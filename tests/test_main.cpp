@@ -130,6 +130,9 @@ void TestTelemetryAdvisorMode() {
     s.sswActive = 1;
     s.frameGenDivisor = 1.0;
 
+    // Attach analyzer to the new PID at writeIdx=0 before pushing samples
+    analyzer.Ingest(s);
+
     // Warmup (90 frames) + steady session (100 frames: 99 at 16.70ms + 1 real 150ms hitch)
     for (int i = 0; i < 190; ++i) {
         const float dt = (i == 150) ? 150.0f : 16.70f;
