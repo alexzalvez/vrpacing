@@ -794,10 +794,15 @@ XrResult XRAPI_CALL Impl_xrCreateSwapchain(XrSession session, const XrSwapchainC
         g_swapchains[real] = std::move(proxy);
         *swapchain = real;
 
+        const uint64_t bpp12 = (createInfo->format == DXGI_FORMAT_R32G32B32A32_FLOAT || createInfo->format == DXGI_FORMAT_R32G32B32A32_TYPELESS) ? 16ull
+                             : (createInfo->format == DXGI_FORMAT_R16G16B16A16_FLOAT || createInfo->format == DXGI_FORMAT_R16G16B16A16_UNORM || createInfo->format == DXGI_FORMAT_R16G16B16A16_TYPELESS) ? 8ull : 4ull;
+        const uint64_t vramMb12 = (static_cast<uint64_t>(realW) * realH * arrSize * imgCount * bpp12) / (1024ull * 1024ull);
         LogMessage(LogLevel::Info, "OpenXR D3D12 Proxy Swapchain created (D3D11On12): " +
                    std::to_string(appW) + "x" + std::to_string(appH) +
                    " (ArraySize=" + std::to_string(arrSize) + ") -> " +
-                   std::to_string(realW) + "x" + std::to_string(realH));
+                   std::to_string(realW) + "x" + std::to_string(realH) +
+                   " x" + std::to_string(imgCount) + " FMT=" + std::to_string(createInfo->format) +
+                   " (~" + std::to_string(vramMb12) + " MB)");
         return XR_SUCCESS;
     }
 
@@ -877,10 +882,15 @@ XrResult XRAPI_CALL Impl_xrCreateSwapchain(XrSession session, const XrSwapchainC
     g_swapchains[real] = std::move(proxy);
     *swapchain = real;
 
+    const uint64_t bpp11 = (createInfo->format == DXGI_FORMAT_R32G32B32A32_FLOAT || createInfo->format == DXGI_FORMAT_R32G32B32A32_TYPELESS) ? 16ull
+                         : (createInfo->format == DXGI_FORMAT_R16G16B16A16_FLOAT || createInfo->format == DXGI_FORMAT_R16G16B16A16_UNORM || createInfo->format == DXGI_FORMAT_R16G16B16A16_TYPELESS) ? 8ull : 4ull;
+    const uint64_t vramMb11 = (static_cast<uint64_t>(realW) * realH * arrSize * imgCount * bpp11) / (1024ull * 1024ull);
     LogMessage(LogLevel::Info, "OpenXR Proxy Swapchain created: " +
                std::to_string(appW) + "x" + std::to_string(appH) +
                " (ArraySize=" + std::to_string(arrSize) + ") -> " +
-               std::to_string(realW) + "x" + std::to_string(realH));
+               std::to_string(realW) + "x" + std::to_string(realH) +
+               " x" + std::to_string(imgCount) + " FMT=" + std::to_string(createInfo->format) +
+               " (~" + std::to_string(vramMb11) + " MB)");
 
     return XR_SUCCESS;
 }

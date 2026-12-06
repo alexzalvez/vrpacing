@@ -30,7 +30,7 @@ namespace vrpacing {
 
 void CheckResult(const std::string& action, HRESULT result) {
     if (FAILED(result)) {
-        const std::string message = "Fallo en " + action + ": " + MapResult(result);
+        const std::string message = "Failed " + action + ": " + MapResult(result);
         LogMessage(LogLevel::Error, message);
         throw std::runtime_error(message);
     }

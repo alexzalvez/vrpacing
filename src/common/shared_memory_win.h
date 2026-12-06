@@ -228,7 +228,7 @@ public:
 
         if (s_lastQpc > 0 && s_qpcFreq > 0) {
             const double dt = static_cast<double>(nowQpc.QuadPart - s_lastQpc) / static_cast<double>(s_qpcFreq);
-            if (dt > 0.002 && dt < 0.500) {
+            if (dt > 0.002 && dt < 5.000) {
                 const float ftMs = static_cast<float>(dt * 1000.0);
                 const uint32_t ftIdx = shared_->frameTimeWriteIdx % 256;
                 shared_->frameTimesMs[ftIdx] = ftMs;

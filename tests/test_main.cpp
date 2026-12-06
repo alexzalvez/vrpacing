@@ -133,9 +133,9 @@ void TestTelemetryAdvisorMode() {
     // Attach analyzer to the new PID at writeIdx=0 before pushing samples
     analyzer.Ingest(s);
 
-    // Warmup (90 frames) + steady session (100 frames: 99 at 16.70ms + 1 real 150ms hitch)
-    for (int i = 0; i < 190; ++i) {
-        const float dt = (i == 150) ? 150.0f : 16.70f;
+    // Warmup (90 frames) + steady session (100 valid frames: 99 at 16.70ms + 1 at 150ms + 1 stall at 600ms)
+    for (int i = 0; i < 191; ++i) {
+        const float dt = (i == 150) ? 150.0f : ((i == 180) ? 600.0f : 16.70f);
         const uint32_t idx = s.frameTimeWriteIdx % 256u;
         s.frameTimesMs[idx] = dt;
         s.frameTimeWriteIdx = (idx + 1u) % 256u;
@@ -146,9 +146,11 @@ void TestTelemetryAdvisorMode() {
     analyzer.Ingest(s);
 
     const auto sm = analyzer.GetSessionMetrics();
-    Check(sm.frameCount >= 95, "advisor: session accumulates frames past warmup");
+    Check(sm.frameCount == 100, "advisor: histogram accumulates exact 100 post-warmup frames");
+    Check(sm.stallsOver500Ms == 1, "advisor: counts >500ms stall transparently");
+    Check(sm.onBudgetPct >= 98.5 && sm.onBudgetPct <= 99.5, "advisor: reports exact OnBudget percentage");
     Check(sm.avgFps < 59.90, "advisor: session avg FPS respects cap with stutter included");
-    Check(sm.p99Ms >= 149.0, "advisor: session p99 captures real >100ms stutter");
+    Check(sm.p99Ms >= 149.9 && sm.p99Ms <= 150.1, "advisor: histogram p99 captures exact 150.0ms hitch");
     Check(sm.onePercentLowFps < 10.0, "advisor: session 1% low reflects real hitch");
 }
 

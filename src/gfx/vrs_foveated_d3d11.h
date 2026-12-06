@@ -121,7 +121,7 @@ private:
 
     static constexpr size_t kMaxPatternsPerLayout = 4;
     static constexpr size_t kMaxUniqueRtLogs = 64;
-    static constexpr size_t kMaxHistogramEntries = 8; // 
+    static constexpr size_t kMaxHistogramEntries = 8;
     static constexpr uint64_t kDrsWindowMs = 5000;
     static constexpr size_t kDrsDistinctThreshold = 3;
 
@@ -189,12 +189,12 @@ private:
 
     std::unordered_set<uint64_t> loggedUniqueRts_;
 
-    // Histograma acotado de asignaciones aceptadas
+    // Bounded histogram of accepted render-target allocations
     std::unordered_map<RtHistogramKey, uint64_t, RtHistogramKeyHash> rtHistogram_;
 
     std::atomic<uint64_t> framesCount_{ 0 };
     std::atomic<uint64_t> candidateBinds_{ 0 };
-    std::atomic<uint64_t> actualNvapiBinds_{ 0 }; // Contador real de llamadas a NVAPI
+    std::atomic<uint64_t> actualNvapiBinds_{ 0 }; // Actual NVAPI bind calls
     std::atomic<uint64_t> enableCount_{ 0 };
     std::atomic<uint64_t> disableCount_{ 0 };
     std::atomic<uint64_t> nvFailCount_{ 0 };

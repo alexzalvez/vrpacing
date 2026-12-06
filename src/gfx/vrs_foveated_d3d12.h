@@ -203,6 +203,8 @@ private:
     std::atomic<uint64_t> rtvUnknownCount_{ 0 };
     std::atomic<uint64_t> beginRpCount_{ 0 };
     std::atomic<uint64_t> visMaskCallsCount_{ 0 };
+    std::atomic<uint64_t> lowScaleRejectCount_{ 0 };
+    std::atomic<bool> lowScaleBypassLogged_{ false };
 };
 
 } // namespace vrpacing

@@ -143,7 +143,7 @@ void AdvanceHookLifecycleLocked() {
         return;
     }
 
-    // Requisito estricto antes de instalar cualquier hook: fijar la DLL en memoria.
+    // Pin the DLL in process memory before installing any hooks.
     if (!g_state.modulePinned) {
         if (TryPinSelfModule()) {
             g_state.modulePinned = true;

@@ -32,6 +32,8 @@ struct SessionMetrics {
     double avgMs = 0.0;
     double p99Ms = 0.0;
     double onePercentLowFps = 0.0;
+    double onBudgetPct = 0.0;
+    uint64_t stallsOver500Ms = 0;
 };
 
 class TelemetryAnalyzer {
@@ -64,9 +66,11 @@ public:
     void Reset() {
         shortWindowMs_.clear();
         evalWindowMs_.clear();
-        sessionSamplesMs_.clear();
+        sessionHist_.fill(0);
         sessionFrameCount_ = 0;
         sessionTotalMs_ = 0.0;
+        sessionOnBudgetCount_ = 0;
+        sessionStallsOver500Ms_ = 0;
         graphHistoryMs_.fill(0.0f);
         lastPid_ = 0;
         lastAppliedCap_ = 0.0;
@@ -104,9 +108,11 @@ public:
             lastAppliedCap_ = shm.appliedCap;
             lastDivisor_ = shm.frameGenDivisor;
             shortWindowMs_.clear();
-            sessionSamplesMs_.clear();
+            sessionHist_.fill(0);
             sessionFrameCount_ = 0;
             sessionTotalMs_ = 0.0;
+            sessionOnBudgetCount_ = 0;
+            sessionStallsOver500Ms_ = 0;
             smoothedGraphMs_ = 0.0f;
             graphHistoryMs_.fill(0.0f);
             hasLatchedVerdict_ = false;
@@ -126,7 +132,13 @@ public:
             const uint32_t idx = (lastReadIdx_ + i) % 256u;
             const float dtMs = shm.frameTimesMs[idx];
 
-            if (dtMs < 2.0f || dtMs > 500.0f) {
+            if (dtMs < 2.0f) {
+                continue;
+            }
+            if (dtMs > 500.0f) {
+                if (initialCollectionDone_) {
+                    sessionStallsOver500Ms_++;
+                }
                 continue;
             }
 
@@ -141,13 +153,16 @@ public:
             }
 
             if (initialCollectionDone_) {
-                if (sessionSamplesMs_.size() < kMaxSessionSamples) {
-                    sessionSamplesMs_.push_back(dtMs);
-                } else {
-                    sessionSamplesMs_[static_cast<size_t>(sessionFrameCount_ % kMaxSessionSamples)] = dtMs;
-                }
+                const size_t bin = std::min<size_t>(
+                    kHistMaxBin,
+                    static_cast<size_t>(std::lround(static_cast<double>(dtMs) * 10.0)));
+                sessionHist_[bin]++;
                 sessionTotalMs_ += static_cast<double>(dtMs);
                 sessionFrameCount_++;
+                const double budgetMs = (shm.appliedCap > 0.0) ? ((1000.0 / shm.appliedCap) + 0.5) : 0.0;
+                if (budgetMs > 0.0 && static_cast<double>(dtMs) <= budgetMs) {
+                    sessionOnBudgetCount_++;
+                }
             }
 
             batchSumMs += dtMs;
@@ -177,30 +192,42 @@ public:
 
     SessionMetrics GetSessionMetrics() const {
         SessionMetrics out{};
-        if (sessionFrameCount_ == 0 || sessionTotalMs_ <= 0.001 || sessionSamplesMs_.empty()) {
+        out.stallsOver500Ms = sessionStallsOver500Ms_;
+        if (sessionFrameCount_ == 0 || sessionTotalMs_ <= 0.001) {
             return out;
         }
 
         out.frameCount = sessionFrameCount_;
         out.avgMs = sessionTotalMs_ / static_cast<double>(sessionFrameCount_);
         out.avgFps = (out.avgMs > 0.001) ? (1000.0 / out.avgMs) : 0.0;
+        out.onBudgetPct = (static_cast<double>(sessionOnBudgetCount_) * 100.0) /
+                          static_cast<double>(sessionFrameCount_);
 
-        std::vector<float> sorted(sessionSamplesMs_.begin(), sessionSamplesMs_.end());
-        const size_t k = std::max<size_t>(1, sorted.size() / 100);
-        std::partial_sort(sorted.begin(), sorted.begin() + k, sorted.end(), std::greater<float>());
-
-        out.p99Ms = static_cast<double>(sorted[k - 1]);
+        const uint64_t k = std::max<uint64_t>(1, sessionFrameCount_ / 100);
+        uint64_t remaining = k;
         double sumWorstMs = 0.0;
-        for (size_t i = 0; i < k; ++i) {
-            sumWorstMs += static_cast<double>(sorted[i]);
+        double p99Ms = 0.0;
+
+        for (size_t b = kHistMaxBin + 1; b-- > 0 && remaining > 0;) {
+            const uint32_t cnt = sessionHist_[b];
+            if (cnt == 0) continue;
+            const uint64_t take = std::min<uint64_t>(remaining, static_cast<uint64_t>(cnt));
+            const double binMs = static_cast<double>(b) * 0.1;
+            sumWorstMs += static_cast<double>(take) * binMs;
+            remaining -= take;
+            if (remaining == 0) {
+                p99Ms = binMs;
+            }
         }
+
+        out.p99Ms = p99Ms;
         const double meanWorstMs = sumWorstMs / static_cast<double>(k);
         out.onePercentLowFps = (meanWorstMs > 0.001) ? (1000.0 / meanWorstMs) : 0.0;
         return out;
     }
 
 private:
-    static constexpr size_t kMaxSessionSamples = 120000;
+    static constexpr size_t kHistMaxBin = 5000; // 0.0 ms to 500.0 ms in 0.1 ms bins (~20 KB fixed)
 
     void PushSmoothedGraphSample(const SharedState& /*shm*/, float batchMeanMs) {
         // Plot measured batch frametimes with light damping and no artificial clamping.
@@ -362,9 +389,11 @@ private:
 
     std::deque<float> shortWindowMs_;
     std::deque<float> evalWindowMs_;
-    std::vector<float> sessionSamplesMs_;
+    std::array<uint32_t, kHistMaxBin + 1> sessionHist_{};
     uint64_t sessionFrameCount_ = 0;
     double sessionTotalMs_ = 0.0;
+    uint64_t sessionOnBudgetCount_ = 0;
+    uint64_t sessionStallsOver500Ms_ = 0;
     std::array<float, 180> graphHistoryMs_{};
     std::vector<float> scratch_;
 

@@ -308,6 +308,8 @@ void VrsFoveatedD3D12::OnSessionCreated(ID3D12Device* dev, const std::string& ex
     std::lock_guard<std::mutex> lock(mutex_);
 
     shutdownLogged_.store(false, std::memory_order_relaxed);
+    lowScaleRejectCount_.store(0, std::memory_order_relaxed);
+    lowScaleBypassLogged_.store(false, std::memory_order_relaxed);
     ID3D12Device* realDev = UnwrapStreamlineObject(dev, "ID3D12Device");
     device_ = realDev;
     rtvDescriptorSize_ = realDev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -1186,9 +1188,15 @@ void VrsFoveatedD3D12::OnPostOMSetRenderTargets(
     fIn.targetEyeW = eyeW;
     fIn.targetEyeH = eyeH;
     fIn.allowArrayAndDoubleWide = false;
-    fIn.allowDoubleWideOnly = true; // 
+    fIn.allowDoubleWideOnly = true;
 
     VrsFilterOutput fOut = EvaluateVrsCandidate(fIn);
+    if (!fOut.accepted && hasValidDsv && eyeW > 0 && std::strcmp(fOut.label, "REJECT_SCALE") == 0) {
+        const float candEyeW = isDwAspect ? (static_cast<float>(rtPod.w) * 0.5f) : static_cast<float>(rtPod.w);
+        if ((candEyeW / static_cast<float>(eyeW)) < kVrsMinScale) {
+            lowScaleRejectCount_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
 
     if (needDistinctLog || fOut.accepted) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1254,7 +1262,7 @@ void VrsFoveatedD3D12::EndFrame() {
         const uint64_t omsrt = omsrtCount_.load(std::memory_order_relaxed);
         const uint64_t direct = directCount_.load(std::memory_order_relaxed);
         const uint64_t candidates = candidatesCount_.load(std::memory_order_relaxed);
-        const uint64_t dw = dwCount_.load(std::memory_order_relaxed); // 
+        const uint64_t dw = dwCount_.load(std::memory_order_relaxed);
         const uint64_t binds = bindsCount_.load(std::memory_order_relaxed);
         const uint64_t resets = resetsCount_.load(std::memory_order_relaxed);
         const uint64_t rtvUnk = rtvUnknownCount_.load(std::memory_order_relaxed);
@@ -1305,6 +1313,14 @@ void VrsFoveatedD3D12::EndFrame() {
                    " texTiles=" + std::to_string(tW) + "x" + std::to_string(tH) +
                    " cap=" + std::to_string(cW) + "x" + std::to_string(cH) +
                    topStr);
+
+        if (binds == 0 && candidates == 0 &&
+            enabled_.load(std::memory_order_relaxed) &&
+            vrs12Ready_.load(std::memory_order_acquire) &&
+            lowScaleRejectCount_.load(std::memory_order_relaxed) > 0 &&
+            !lowScaleBypassLogged_.exchange(true, std::memory_order_relaxed)) {
+            LogMessage(LogLevel::Info, "VRS12: Depth-bound candidate RTs were below kVrsMinScale (0.75x, e.g., DLSS Balanced/Performance); VRS intentionally bypassed to preserve upscaler quality.");
+        }
     }
 }
 

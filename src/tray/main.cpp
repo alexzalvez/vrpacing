@@ -374,13 +374,18 @@ void LogSessionSummaryAndReset() {
         advisorUtf8 = "Advisor: No verdict recorded";
     }
 
+    if (advisorUtf8.rfind("Advisor: ", 0) == 0) {
+        advisorUtf8.erase(0, 9);
+    }
+
     char summaryBuf[512]{};
     if (sm.frameCount > 0 && sm.avgFps > 1.0) {
         std::snprintf(summaryBuf, sizeof(summaryBuf),
-                      "Session Summary [%s]: Frames=%llu | Avg=%.1f FPS (%.2f ms) | p99=%.2f ms | 1%% Low=%.1f FPS | %s",
+                      "Session Summary [%s]: Frames=%llu | Avg=%.1f FPS (%.2f ms) | p99=%.1f ms | 1%% Low=%.1f FPS | OnBudget=%.1f%% | Stalls>500ms=%llu | EndState: %s",
                       procUtf8.c_str(),
                       static_cast<unsigned long long>(sm.frameCount),
                       sm.avgFps, sm.avgMs, sm.p99Ms, sm.onePercentLowFps,
+                      sm.onBudgetPct, static_cast<unsigned long long>(sm.stallsOver500Ms),
                       advisorUtf8.c_str());
     } else if (g_advisor.GetAvgFps() > 1.0) {
         const double avgFps = g_advisor.GetAvgFps();
