@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <algorithm>
 #include <array>
@@ -24,6 +24,14 @@ struct AdvisorReport {
     int32_t state = static_cast<int32_t>(AdvisorState::Idle);
     wchar_t summaryLine[160]{};
     wchar_t detailLine[160]{};
+};
+
+struct SessionMetrics {
+    uint64_t frameCount = 0;
+    double avgFps = 0.0;
+    double avgMs = 0.0;
+    double p99Ms = 0.0;
+    double onePercentLowFps = 0.0;
 };
 
 class TelemetryAnalyzer {
@@ -56,6 +64,9 @@ public:
     void Reset() {
         shortWindowMs_.clear();
         evalWindowMs_.clear();
+        sessionSamplesMs_.clear();
+        sessionFrameCount_ = 0;
+        sessionTotalMs_ = 0.0;
         graphHistoryMs_.fill(0.0f);
         lastPid_ = 0;
         lastAppliedCap_ = 0.0;
@@ -93,6 +104,9 @@ public:
             lastAppliedCap_ = shm.appliedCap;
             lastDivisor_ = shm.frameGenDivisor;
             shortWindowMs_.clear();
+            sessionSamplesMs_.clear();
+            sessionFrameCount_ = 0;
+            sessionTotalMs_ = 0.0;
             smoothedGraphMs_ = 0.0f;
             graphHistoryMs_.fill(0.0f);
             hasLatchedVerdict_ = false;
@@ -112,7 +126,7 @@ public:
             const uint32_t idx = (lastReadIdx_ + i) % 256u;
             const float dtMs = shm.frameTimesMs[idx];
 
-            if (dtMs < 2.0f || dtMs > 100.0f) {
+            if (dtMs < 2.0f || dtMs > 500.0f) {
                 continue;
             }
 
@@ -124,6 +138,16 @@ public:
             evalWindowMs_.push_back(dtMs);
             if (evalWindowMs_.size() > 300) {
                 evalWindowMs_.pop_front();
+            }
+
+            if (initialCollectionDone_) {
+                if (sessionSamplesMs_.size() < kMaxSessionSamples) {
+                    sessionSamplesMs_.push_back(dtMs);
+                } else {
+                    sessionSamplesMs_[static_cast<size_t>(sessionFrameCount_ % kMaxSessionSamples)] = dtMs;
+                }
+                sessionTotalMs_ += static_cast<double>(dtMs);
+                sessionFrameCount_++;
             }
 
             batchSumMs += dtMs;
@@ -151,33 +175,40 @@ public:
     const std::array<float, 180>& GetGraphHistory() const { return graphHistoryMs_; }
     size_t GetSampleCount() const { return evalWindowMs_.size(); }
 
-private:
-    void PushSmoothedGraphSample(const SharedState& shm, float batchMeanMs) {
-        const float avgMs = static_cast<float>(1000.0 / avgFps_);
-        const float targetMs = (shm.appliedCap > 0.0) ? static_cast<float>(1000.0 / shm.appliedCap) : avgMs;
-        const bool isSustained = (shm.appliedCap > 0.0) && (avgFps_ >= (shm.appliedCap - 1.5));
+    SessionMetrics GetSessionMetrics() const {
+        SessionMetrics out{};
+        if (sessionFrameCount_ == 0 || sessionTotalMs_ <= 0.001 || sessionSamplesMs_.empty()) {
+            return out;
+        }
 
-        float desiredMs = avgMs;
-        if (isSustained) {
-            // Cuando Avg FPS sostiene el cap, la grafica refleja la estabilidad de la media
-            // amortiguando picos aislados de 1% low y micro-oscilaciones de fase del visor.
-            const float clampedBatch = std::clamp(batchMeanMs, targetMs - 0.30f, targetMs + 0.30f);
-            desiredMs = 0.88f * avgMs + 0.12f * clampedBatch;
-            if (smoothedGraphMs_ <= 0.1f) {
-                smoothedGraphMs_ = desiredMs;
-                graphHistoryMs_.fill(smoothedGraphMs_);
-            } else {
-                smoothedGraphMs_ = 0.82f * smoothedGraphMs_ + 0.18f * desiredMs;
-            }
+        out.frameCount = sessionFrameCount_;
+        out.avgMs = sessionTotalMs_ / static_cast<double>(sessionFrameCount_);
+        out.avgFps = (out.avgMs > 0.001) ? (1000.0 / out.avgMs) : 0.0;
+
+        std::vector<float> sorted(sessionSamplesMs_.begin(), sessionSamplesMs_.end());
+        const size_t k = std::max<size_t>(1, sorted.size() / 100);
+        std::partial_sort(sorted.begin(), sorted.begin() + k, sorted.end(), std::greater<float>());
+
+        out.p99Ms = static_cast<double>(sorted[k - 1]);
+        double sumWorstMs = 0.0;
+        for (size_t i = 0; i < k; ++i) {
+            sumWorstMs += static_cast<double>(sorted[i]);
+        }
+        const double meanWorstMs = sumWorstMs / static_cast<double>(k);
+        out.onePercentLowFps = (meanWorstMs > 0.001) ? (1000.0 / meanWorstMs) : 0.0;
+        return out;
+    }
+
+private:
+    static constexpr size_t kMaxSessionSamples = 120000;
+
+    void PushSmoothedGraphSample(const SharedState& /*shm*/, float batchMeanMs) {
+        // Plot measured batch frametimes with light damping and no artificial clamping.
+        if (smoothedGraphMs_ <= 0.1f) {
+            smoothedGraphMs_ = batchMeanMs;
+            graphHistoryMs_.fill(smoothedGraphMs_);
         } else {
-            // Cuando el equipo NO sostiene el objetivo, mostrar las fluctuaciones reales de la media
-            desiredMs = 0.55f * avgMs + 0.45f * batchMeanMs;
-            if (smoothedGraphMs_ <= 0.1f) {
-                smoothedGraphMs_ = desiredMs;
-                graphHistoryMs_.fill(smoothedGraphMs_);
-            } else {
-                smoothedGraphMs_ = 0.50f * smoothedGraphMs_ + 0.50f * desiredMs;
-            }
+            smoothedGraphMs_ = 0.50f * smoothedGraphMs_ + 0.50f * batchMeanMs;
         }
 
         std::rotate(graphHistoryMs_.begin(), graphHistoryMs_.begin() + 1, graphHistoryMs_.end());
@@ -331,6 +362,9 @@ private:
 
     std::deque<float> shortWindowMs_;
     std::deque<float> evalWindowMs_;
+    std::vector<float> sessionSamplesMs_;
+    uint64_t sessionFrameCount_ = 0;
+    double sessionTotalMs_ = 0.0;
     std::array<float, 180> graphHistoryMs_{};
     std::vector<float> scratch_;
 

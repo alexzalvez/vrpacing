@@ -28,13 +28,10 @@ int64_t AdvanceDeadlineNoDrift(int64_t prevDeadlineTicks, int64_t nowTicks, int6
     }
 
     int64_t next = prevDeadlineTicks + periodTicks;
-    if (next < nowTicks - periodTicks) {
-        const int64_t behind = nowTicks - next;
-        const int64_t skip = behind / periodTicks;
-        next += skip * periodTicks;
-        while (next < nowTicks) {
-            next += periodTicks;
-        }
+    if (next < nowTicks) {
+        // Missed deadline: release the late frame immediately and re-anchor
+        // the next period from nowTicks so we never emit a catch-up burst frame.
+        return nowTicks;
     }
     return next;
 }

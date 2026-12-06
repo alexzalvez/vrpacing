@@ -71,7 +71,12 @@ void TestLimiterMath() {
     Check(ticks == 100000, "limiter: exact ticks");
 
     const int64_t next = vrpacing::AdvanceDeadlineNoDrift(1000, 5000, 1000);
-    Check(next >= 5000, "limiter: drift-free resync");
+    Check(next == 5000, "limiter: drift-free resync re-anchors to now");
+
+    const int64_t afterHitch = vrpacing::AdvanceDeadlineNoDrift(1000, 2400, 1000);
+    Check(afterHitch == 2400, "limiter: missed deadline does not stay in the past");
+    const int64_t nextFrame = vrpacing::AdvanceDeadlineNoDrift(afterHitch, 2800, 1000);
+    Check(nextFrame == 3400 && (nextFrame - afterHitch) == 1000, "limiter: no catch-up burst after hitch");
 }
 
 void TestHzTracker() {
@@ -114,6 +119,34 @@ void TestTelemetryAdvisorMode() {
     vrpacing::TelemetryAnalyzer::ResolveDisplayMode(shm, isSsw, targetHz, panelHz);
     Check(!isSsw && std::abs(targetHz - 90.0) < 0.1 && std::abs(panelHz - 90.0) < 0.1,
           "advisor: native refresh mode");
+
+    // Verify full-session metrics (p99, 1% Low, no 100ms drop bias, no artificial graph clamp)
+    vrpacing::TelemetryAnalyzer analyzer;
+    vrpacing::SharedState s{};
+    s.activePid = 4242;
+    s.effectiveHz = 60.0;
+    s.rawPanelHz = 120.0;
+    s.appliedCap = 59.90;
+    s.sswActive = 1;
+    s.frameGenDivisor = 1.0;
+
+    // Warmup (90 frames) + steady session (100 frames: 99 at 16.70ms + 1 real 150ms hitch)
+    for (int i = 0; i < 190; ++i) {
+        const float dt = (i == 150) ? 150.0f : 16.70f;
+        const uint32_t idx = s.frameTimeWriteIdx % 256u;
+        s.frameTimesMs[idx] = dt;
+        s.frameTimeWriteIdx = (idx + 1u) % 256u;
+        if ((i % 10) == 9) {
+            analyzer.Ingest(s);
+        }
+    }
+    analyzer.Ingest(s);
+
+    const auto sm = analyzer.GetSessionMetrics();
+    Check(sm.frameCount >= 95, "advisor: session accumulates frames past warmup");
+    Check(sm.avgFps < 59.90, "advisor: session avg FPS respects cap with stutter included");
+    Check(sm.p99Ms >= 149.0, "advisor: session p99 captures real >100ms stutter");
+    Check(sm.onePercentLowFps < 10.0, "advisor: session 1% low reflects real hitch");
 }
 
 #ifdef _WIN32

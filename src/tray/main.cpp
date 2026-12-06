@@ -366,8 +366,8 @@ void LogSessionSummaryAndReset() {
         procUtf8 = "PID " + std::to_string(g_shared->activePid);
     }
 
-    const double avgFps = g_advisor.GetAvgFps();
-    const double onePctLow = g_advisor.GetOnePercentLowFps();
+    g_advisor.Ingest(*g_shared);
+    const auto sm = g_advisor.GetSessionMetrics();
     const auto rep = g_advisor.GetReport();
     std::string advisorUtf8 = WideToUtf8String(rep.summaryLine);
     if (advisorUtf8.empty()) {
@@ -375,11 +375,19 @@ void LogSessionSummaryAndReset() {
     }
 
     char summaryBuf[512]{};
-    if (avgFps > 1.0) {
+    if (sm.frameCount > 0 && sm.avgFps > 1.0) {
+        std::snprintf(summaryBuf, sizeof(summaryBuf),
+                      "Session Summary [%s]: Frames=%llu | Avg=%.1f FPS (%.2f ms) | p99=%.2f ms | 1%% Low=%.1f FPS | %s",
+                      procUtf8.c_str(),
+                      static_cast<unsigned long long>(sm.frameCount),
+                      sm.avgFps, sm.avgMs, sm.p99Ms, sm.onePercentLowFps,
+                      advisorUtf8.c_str());
+    } else if (g_advisor.GetAvgFps() > 1.0) {
+        const double avgFps = g_advisor.GetAvgFps();
         const double avgMs = 1000.0 / avgFps;
         std::snprintf(summaryBuf, sizeof(summaryBuf),
-                      "Session Summary [%s]: Avg=%.1f FPS (%.1f ms) | 1%% Low=%.1f FPS | %s",
-                      procUtf8.c_str(), avgFps, avgMs, onePctLow, advisorUtf8.c_str());
+                      "Session Summary [%s]: Avg=%.1f FPS (%.2f ms) | 1%% Low=%.1f FPS | %s",
+                      procUtf8.c_str(), avgFps, avgMs, g_advisor.GetOnePercentLowFps(), advisorUtf8.c_str());
     } else {
         std::snprintf(summaryBuf, sizeof(summaryBuf),
                       "Session Summary [%s]: %s",

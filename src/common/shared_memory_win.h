@@ -203,16 +203,19 @@ public:
             }
         }
 
-        if (!IsTelemetryActive()) {
-            return;
-        }
-
         static int64_t s_lastQpc = 0;
         static int64_t s_qpcFreq = 0;
         static double s_samples[180]{};
         static size_t s_sampleIdx = 0;
         static size_t s_sampleCount = 0;
         static uint32_t s_calcCounter = 0;
+
+        if (pidChanged) {
+            s_lastQpc = 0;
+            s_sampleIdx = 0;
+            s_sampleCount = 0;
+            s_calcCounter = 0;
+        }
 
         if (s_qpcFreq == 0) {
             LARGE_INTEGER f{};
@@ -225,19 +228,20 @@ public:
 
         if (s_lastQpc > 0 && s_qpcFreq > 0) {
             const double dt = static_cast<double>(nowQpc.QuadPart - s_lastQpc) / static_cast<double>(s_qpcFreq);
-            if (dt > 0.002 && dt < 0.100) {
+            if (dt > 0.002 && dt < 0.500) {
                 const float ftMs = static_cast<float>(dt * 1000.0);
                 const uint32_t ftIdx = shared_->frameTimeWriteIdx % 256;
                 shared_->frameTimesMs[ftIdx] = ftMs;
                 std::atomic_thread_fence(std::memory_order_release);
                 shared_->frameTimeWriteIdx = (ftIdx + 1) % 256;
 
-                s_samples[s_sampleIdx] = dt;
-                s_sampleIdx = (s_sampleIdx + 1) % 180;
-                if (s_sampleCount < 180) s_sampleCount++;
+                if (IsTelemetryActive()) {
+                    s_samples[s_sampleIdx] = dt;
+                    s_sampleIdx = (s_sampleIdx + 1) % 180;
+                    if (s_sampleCount < 180) s_sampleCount++;
 
-                s_calcCounter++;
-                if (s_calcCounter >= 30 && s_sampleCount >= 30) {
+                    s_calcCounter++;
+                    if (s_calcCounter >= 30 && s_sampleCount >= 30) {
                     s_calcCounter = 0;
                     double sumDt = 0.0;
                     double sorted[180]{};
@@ -257,6 +261,7 @@ public:
                     if (p99Dt > 0.0) {
                         shared_->onePercentLowFps = 1.0 / p99Dt;
                     }
+                    }
                 }
             }
         }
@@ -273,7 +278,7 @@ public:
     }
 
     void PushFrameTime(float frameTimeMs) {
-        if (!OpenOrCreate() || !shared_ || !IsTelemetryActive()) return;
+        if (!OpenOrCreate() || !shared_) return;
         const uint32_t idx = shared_->frameTimeWriteIdx % 256;
         shared_->frameTimesMs[idx] = frameTimeMs;
         std::atomic_thread_fence(std::memory_order_release);
