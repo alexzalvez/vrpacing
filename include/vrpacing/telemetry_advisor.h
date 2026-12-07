@@ -104,19 +104,21 @@ public:
             }
         }
 
-        if (std::abs(shm.appliedCap - lastAppliedCap_) > 0.5) {
+        if (shm.appliedCap > 0.0) {
+            if (lastAppliedCap_ > 0.0 && std::abs(shm.appliedCap - lastAppliedCap_) > 0.5) {
+                shortWindowMs_.clear();
+                sessionHist_.fill(0);
+                sessionFrameCount_ = 0;
+                sessionTotalMs_ = 0.0;
+                sessionOnBudgetCount_ = 0;
+                sessionStallsOver500Ms_ = 0;
+                smoothedGraphMs_ = 0.0f;
+                graphHistoryMs_.fill(0.0f);
+                hasLatchedVerdict_ = false;
+                pendingTicks_ = 0;
+            }
             lastAppliedCap_ = shm.appliedCap;
             lastDivisor_ = shm.frameGenDivisor;
-            shortWindowMs_.clear();
-            sessionHist_.fill(0);
-            sessionFrameCount_ = 0;
-            sessionTotalMs_ = 0.0;
-            sessionOnBudgetCount_ = 0;
-            sessionStallsOver500Ms_ = 0;
-            smoothedGraphMs_ = 0.0f;
-            graphHistoryMs_.fill(0.0f);
-            hasLatchedVerdict_ = false;
-            pendingTicks_ = 0;
         }
 
         const uint32_t writeIdx = shm.frameTimeWriteIdx % 256u;

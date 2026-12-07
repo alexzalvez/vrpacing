@@ -173,6 +173,11 @@ void TestTelemetryAdvisorMode() {
     Check(sm.avgFps < 59.90, "advisor: session avg FPS respects cap with stutter included");
     Check(sm.p99Ms >= 149.9 && sm.p99Ms <= 150.1, "advisor: histogram p99 captures exact 150.0ms hitch");
     Check(sm.onePercentLowFps < 10.0, "advisor: session 1% low reflects real hitch");
+
+    // Teardown drop of appliedCap to 0.0 must preserve accumulated session frames
+    s.appliedCap = 0.0;
+    analyzer.Ingest(s);
+    Check(analyzer.GetSessionMetrics().frameCount == 100, "advisor: teardown appliedCap=0 preserves session summary");
 }
 
 void TestPacingStats() {
