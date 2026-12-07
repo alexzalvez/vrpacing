@@ -199,6 +199,27 @@ void RecordOpenXrEndFrameTiming() {
     g_xrPacingDiag.lastEndFrameQpc = now.QuadPart;
 }
 
+std::atomic<uint64_t> g_visMaskCallsD3D11{ 0 };
+
+bool IsCurrentProcessBlacklisted() {
+    static int s_cached = -1;
+    if (s_cached != -1) return (s_cached == 1);
+
+    wchar_t modPath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, modPath, MAX_PATH);
+    std::wstring p(modPath);
+    const auto pos = p.find_last_of(L"\\/");
+    if (pos != std::wstring::npos) p = p.substr(pos + 1);
+    std::transform(p.begin(), p.end(), p.begin(), ::towlower);
+
+    if (p == L"cemu.exe" || p == L"ofxrbridgetray.exe" || p == L"ofxrbridge.exe") {
+        s_cached = 1;
+        return true;
+    }
+    s_cached = 0;
+    return false;
+}
+
 void FlushOpenXrDiagnosticsLog() {
     if (IsCurrentProcessBlacklisted() || g_limiter.QpcFrequency() <= 0) {
         return;
@@ -234,27 +255,6 @@ void FlushOpenXrDiagnosticsLog() {
     g_xrPacingDiag.Reset();
     g_limiter.ResetDiagnostics();
     g_limiter.ResetPhase();
-}
-
-std::atomic<uint64_t> g_visMaskCallsD3D11{ 0 };
-
-bool IsCurrentProcessBlacklisted() {
-    static int s_cached = -1;
-    if (s_cached != -1) return (s_cached == 1);
-
-    wchar_t modPath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, modPath, MAX_PATH);
-    std::wstring p(modPath);
-    const auto pos = p.find_last_of(L"\\/");
-    if (pos != std::wstring::npos) p = p.substr(pos + 1);
-    std::transform(p.begin(), p.end(), p.begin(), ::towlower);
-
-    if (p == L"cemu.exe" || p == L"ofxrbridgetray.exe" || p == L"ofxrbridge.exe") {
-        s_cached = 1;
-        return true;
-    }
-    s_cached = 0;
-    return false;
 }
 
 bool IsCurrentProcessVrsAutoExcluded() {
