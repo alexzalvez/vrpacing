@@ -59,7 +59,7 @@ public:
             shared_->version = kSharedStateVersion;
             shared_->flags = kFlagEnabled | kFlagUpscalingEnabled | kFlagPacingEnabled | kFlagTelemetryActive;
             shared_->frameGenDivisor = 1.0;
-            shared_->offsetFps = 0.0;
+            shared_->offsetFps = 0.10;
             wcscpy_s(shared_->activeApi, L"Idle");
             wcscpy_s(shared_->hookedProcess, L"None");
         }

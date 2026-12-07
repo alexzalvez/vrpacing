@@ -19,7 +19,8 @@ int64_t ComputeFramePeriodTicks(double targetFps, int64_t qpcFrequency) {
         return 0;
     }
     const double ticks = static_cast<double>(qpcFrequency) / targetFps;
-    return std::max<int64_t>(1, static_cast<int64_t>(std::llround(ticks)));
+    // Round up (with tiny FP epsilon) so quantized period never exceeds targetFps.
+    return std::max<int64_t>(1, static_cast<int64_t>(std::ceil(ticks - 1e-9)));
 }
 
 int64_t AdvanceDeadlineNoDrift(int64_t prevDeadlineTicks, int64_t nowTicks, int64_t periodTicks) {
@@ -39,27 +40,24 @@ int64_t AdvanceDeadlineNoDrift(int64_t prevDeadlineTicks, int64_t nowTicks, int6
     return next;
 }
 
-int64_t ComputeNextLimiterDeadline(int64_t prevDeadlineTicks,
-                                   int64_t nowTicks,
-                                   int64_t periodTicks,
-                                   bool compositorEdgeLocked,
-                                   int64_t lastRuntimeExitTicks,
-                                   int64_t leadMarginTicks) {
+int64_t ComputeAtomicDeadline(int64_t prevDeadlineTicks, int64_t nowTicks, int64_t periodTicks) {
     if (periodTicks <= 0) {
         return nowTicks;
     }
-
-    if (compositorEdgeLocked && lastRuntimeExitTicks > 0) {
-        const int64_t clampedLead = std::clamp<int64_t>(leadMarginTicks, 0, periodTicks / 8);
-        const int64_t anchored = lastRuntimeExitTicks + periodTicks - clampedLead;
-        return (anchored > nowTicks) ? anchored : nowTicks;
-    }
-
     if (prevDeadlineTicks <= 0) {
         return nowTicks + periodTicks;
     }
+    const int64_t next = prevDeadlineTicks + periodTicks;
+    // Strict upper-bound pacing: never emit compressed <periodTicks catch-up bursts after slow frames.
+    return (nowTicks > next) ? nowTicks : next;
+}
 
-    return AdvanceDeadlineNoDrift(prevDeadlineTicks, nowTicks, periodTicks);
+int64_t ClampPostWakeDeadline(int64_t plannedDeadlineTicks, int64_t actualWakeTicks, int64_t maxOvershootTicks) {
+    if (plannedDeadlineTicks <= 0) {
+        return actualWakeTicks;
+    }
+    const int64_t overshoot = actualWakeTicks - plannedDeadlineTicks;
+    return (overshoot > maxOvershootTicks) ? actualWakeTicks : plannedDeadlineTicks;
 }
 
 } // namespace vrpacing

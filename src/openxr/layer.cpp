@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <cwctype>
 #include <filesystem>
@@ -138,6 +139,18 @@ uint32_t g_vrsTargetEyeW = 0;
 uint32_t g_vrsTargetEyeH = 0;
 bool g_vrsLastEnabled = false;
 int g_vrsLastDebugMode = -1;
+
+struct OpenXrPacingDiagnostics {
+    uint64_t runtimeUnderCapCount = 0;
+    uint64_t hmdDroppedSlots = 0;
+    XrTime prevPredictedDisplayTime = 0;
+
+    void Reset() {
+        runtimeUnderCapCount = 0;
+        hmdDroppedSlots = 0;
+        prevPredictedDisplayTime = 0;
+    }
+} g_xrPacingDiag;
 
 std::atomic<uint64_t> g_visMaskCallsD3D11{ 0 };
 
@@ -546,6 +559,9 @@ XrResult XRAPI_CALL Impl_xrCreateSession(XrInstance instance, const XrSessionCre
         g_vrsTargetEyeH = 0;
         g_vrsLastEnabled = false;
         g_vrsLastDebugMode = -1;
+        g_xrPacingDiag.Reset();
+        g_limiter.ResetDiagnostics();
+        g_limiter.ResetPhase();
 
         if (g_d3d11Device && !IsCurrentProcessBlacklisted()) {
             g_openXrSessionActive.store(true, std::memory_order_relaxed);
@@ -597,6 +613,19 @@ XrResult XRAPI_CALL Impl_xrDestroySession(XrSession session) {
     g_vdxrWarmupFrames.store(0, std::memory_order_relaxed);
     if (g_shm.IsOpenXrD3D11ActiveForCurrentProcess()) {
         g_shm.SetOpenXrD3D11Pid(0);
+    }
+    if (!IsCurrentProcessBlacklisted() && g_limiter.QpcFrequency() > 0) {
+        char diagBuf[256]{};
+        std::snprintf(diagBuf, sizeof(diagBuf),
+                      "OpenXR Pacing Diagnostics: MaxTimerWakeOvershootUs=%.1f | LimiterUnderCap=%llu | RuntimeUnderCap=%llu | HmdDroppedSlots=%llu",
+                      g_limiter.GetMaxTimerWakeOvershootUs(),
+                      static_cast<unsigned long long>(g_limiter.GetLimiterUnderCapCount()),
+                      static_cast<unsigned long long>(g_xrPacingDiag.runtimeUnderCapCount),
+                      static_cast<unsigned long long>(g_xrPacingDiag.hmdDroppedSlots));
+        LogMessage(LogLevel::Info, diagBuf);
+        g_xrPacingDiag.Reset();
+        g_limiter.ResetDiagnostics();
+        g_limiter.ResetPhase();
     }
     if (g_activeSession == session) {
         g_activeSession = XR_NULL_HANDLE;
@@ -1226,17 +1255,10 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
         g_limiter.ResetPhase();
     }
 
-    LARGE_INTEGER beforeWaitQpc{};
-    QueryPerformanceCounter(&beforeWaitQpc);
-
     XrResult res = g_nextWaitFrame(session, info, state);
 
     LARGE_INTEGER afterWaitQpc{};
     QueryPerformanceCounter(&afterWaitQpc);
-
-    if (g_cfg.pacing.enabled) {
-        g_limiter.RecordRuntimeWait(beforeWaitQpc.QuadPart, afterWaitQpc.QuadPart);
-    }
 
     if (XR_SUCCEEDED(res) && state) {
         if (state->predictedDisplayTime > 0) {
@@ -1253,12 +1275,31 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
                     s_sswHalfRateActive = false;
                 }
             }
+            if (state->predictedDisplayTime > 0) {
+                const double divisor = (manualSubRate && (s_panelHz <= 60.5)) ? 1.0 : g_cfg.pacing.frameGenDivisor;
+                const double effectiveDisplayHz = (hz > 10.0) ? (hz / divisor) : (1e9 / static_cast<double>(state->predictedDisplayPeriod));
+                const int64_t expectedPeriodNs = (effectiveDisplayHz > 1.0) ? static_cast<int64_t>(std::llround(1e9 / effectiveDisplayHz)) : 0;
+                if (s_warmupFrames >= 30 && g_xrPacingDiag.prevPredictedDisplayTime > 0 && expectedPeriodNs > 0) {
+                    const int64_t displayDeltaNs = state->predictedDisplayTime - g_xrPacingDiag.prevPredictedDisplayTime;
+                    if (displayDeltaNs > static_cast<int64_t>(static_cast<double>(expectedPeriodNs) * 1.5) && displayDeltaNs < 250000000LL) {
+                        ++g_xrPacingDiag.hmdDroppedSlots;
+                    }
+                }
+                g_xrPacingDiag.prevPredictedDisplayTime = state->predictedDisplayTime;
+            }
         }
     }
 
     if (s_qpcFreq > 0) {
         if (s_lastWaitExitQpc > 0) {
-            const double dt = static_cast<double>(afterWaitQpc.QuadPart - s_lastWaitExitQpc) / static_cast<double>(s_qpcFreq);
+            const int64_t exitDeltaTicks = afterWaitQpc.QuadPart - s_lastWaitExitQpc;
+            const double dt = static_cast<double>(exitDeltaTicks) / static_cast<double>(s_qpcFreq);
+            if (g_cfg.pacing.enabled && s_warmupFrames >= 30 && g_limiter.PeriodTicks() > 0) {
+                const int64_t tolTicks = (std::max)(int64_t{1}, static_cast<int64_t>(std::llround(0.0001 * static_cast<double>(s_qpcFreq))));
+                if (exitDeltaTicks < (g_limiter.PeriodTicks() - tolTicks)) {
+                    ++g_xrPacingDiag.runtimeUnderCapCount;
+                }
+            }
             if (dt > 0.250) {
                 s_sswHalfRateHits = 0;
                 s_sswFullRateHits = 0;

@@ -924,18 +924,11 @@ vr::EVRCompositorError __fastcall HookedWaitGetPoses(void* self,
         g_limiter.ResetPhase();
     }
 
-    LARGE_INTEGER beforeWaitQpc{};
-    QueryPerformanceCounter(&beforeWaitQpc);
-
     vr::EVRCompositorError res = CALL_ORIG_WAIT(origFn, self, pRenderPoseArray, unRenderPoseArrayCount, pGamePoseArray, unGamePoseArrayCount);
 #undef CALL_ORIG_WAIT
 
     LARGE_INTEGER afterWaitQpc{};
     QueryPerformanceCounter(&afterWaitQpc);
-
-    if (hasSubmitted3D && g_cfg.pacing.enabled) {
-        g_limiter.RecordRuntimeWait(beforeWaitQpc.QuadPart, afterWaitQpc.QuadPart);
-    }
 
     const int32_t vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
     const int32_t maskStatus = (g_cfg.mask.openvrMode > 0 && g_openVrHamActive.load(std::memory_order_relaxed)) ? 1 : 0;

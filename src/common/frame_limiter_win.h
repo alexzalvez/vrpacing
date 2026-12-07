@@ -14,19 +14,24 @@ public:
     bool Initialize();
     void SetTargetFps(double targetFps);
     void WaitBeforeRuntime();
-    void RecordRuntimeWait(int64_t waitStartQpc, int64_t waitEndQpc);
     void ResetPhase();
     int64_t QpcFrequency() const { return qpcFreq_; }
+    int64_t PeriodTicks() const { return periodTicks_; }
+    double GetMaxTimerWakeOvershootUs() const;
+    uint64_t GetLimiterUnderCapCount() const { return limiterUnderCapCount_; }
+    void ResetDiagnostics();
 
 private:
     int64_t qpcFreq_ = 0;
     int64_t periodTicks_ = 0;
     int64_t nextDeadline_ = 0;
-    int64_t leadMarginTicks_ = 0;
-    int64_t blockingThresholdTicks_ = 0;
-    int64_t lastRuntimeExitQpc_ = 0;
+    int64_t prevExitQpc_ = 0;
+    int64_t spinMarginTicks_ = 0;
+    int64_t maxWakeOvershootTicks_ = 0;
+    int64_t underCapTolTicks_ = 0;
+    int64_t maxTimerWakeOvershootTicks_ = 0;
+    uint64_t limiterUnderCapCount_ = 0;
     double lastTargetFps_ = 0.0;
-    bool compositorEdgeLocked_ = false;
     void* timerHandle_ = nullptr;
 };
 

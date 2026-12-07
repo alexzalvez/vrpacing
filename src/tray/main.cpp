@@ -47,8 +47,6 @@ constexpr UINT ID_CHECK_FFR = 2013;
 constexpr UINT ID_BTN_RESET_STATS = 2015;
 constexpr UINT ID_BTN_OPEN_SHOTS = 2016;
 constexpr UINT ID_CHECK_SMAA = 2017;
-constexpr UINT ID_CHECK_PACING = 2018;
-constexpr UINT ID_CHECK_OFFSET = 2019;
 
 // Tray Menu IDs
 constexpr UINT ID_TRAY_OPEN = 3001;
@@ -63,7 +61,6 @@ constexpr UINT ID_TRAY_TAKE_SHOT = 3014;
 constexpr UINT ID_TRAY_OPEN_SHOTS = 3015;
 constexpr UINT ID_TRAY_SMAA = 3016;
 constexpr UINT ID_TRAY_PACING = 3017;
-constexpr UINT ID_TRAY_OFFSET = 3018;
 
 constexpr RECT kGraphRect = { 30, 172, 434, 246 };
 
@@ -118,8 +115,6 @@ HWND g_hChkNis = nullptr;
 HWND g_hChkSmaa = nullptr;
 HWND g_hChkFfr = nullptr;
 HWND g_hChkMask = nullptr;
-HWND g_hChkPacing = nullptr;
-HWND g_hChkOffset = nullptr;
 HWND g_hRadio1x = nullptr;
 HWND g_hRadioHalf = nullptr;
 
@@ -291,14 +286,6 @@ void SyncUiWithConfig() {
     if (g_hChkMask) {
         SendMessageW(g_hChkMask, BM_SETCHECK, g_cfg.mask.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
     }
-    if (g_hChkPacing) {
-        SendMessageW(g_hChkPacing, BM_SETCHECK, g_cfg.pacing.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    }
-    if (g_hChkOffset) {
-        const bool useOffset = (g_cfg.pacing.offsetFps > 0.001);
-        SendMessageW(g_hChkOffset, BM_SETCHECK, useOffset ? BST_CHECKED : BST_UNCHECKED, 0);
-        EnableWindow(g_hChkOffset, g_cfg.pacing.enabled ? TRUE : FALSE);
-    }
 
     const double divisor = g_cfg.pacing.frameGenDivisor;
     const bool isHalf = (divisor > 1.05);
@@ -316,7 +303,7 @@ void SaveAndPropagate() {
     g_cfg.mask.segments = 256;
     g_cfg.ffr.innerRadius = 0.60f;
     g_cfg.ffr.openxrEnabled = g_cfg.ffr.enabled;
-    g_cfg.pacing.offsetFps = (g_cfg.pacing.offsetFps > 0.001) ? 0.10 : 0.0;
+    g_cfg.pacing.offsetFps = 0.10;
 
     if (g_cfg.pacing.frameGenDivisor > 1.05) {
         g_cfg.pacing.frameGenDivisor = 2.0;
@@ -585,10 +572,8 @@ void UpdateTelemetryDisplay(bool forceUpdate = false) {
         wcscpy_s(txtCap, L"Active Cap: Off (Pass-through)");
     } else if (hasApi && g_shared->appliedCap > 0.0) {
         swprintf_s(txtCap, L"Active Cap: %.2f FPS", g_shared->appliedCap);
-    } else if (g_cfg.pacing.offsetFps > 0.001) {
-        swprintf_s(txtCap, L"Active Cap: Armed (-%.2f FPS)", g_cfg.pacing.offsetFps);
     } else {
-        wcscpy_s(txtCap, L"Active Cap: Armed (Exact Lock)");
+        wcscpy_s(txtCap, L"Active Cap: Armed (-0.10 FPS)");
     }
 
     if (hasApi && g_shared->avgFps > 5.0) {
@@ -686,9 +671,7 @@ void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(hMenu, MF_STRING | (g_cfg.mask.enabled ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_MASK, L"Enable Pre-Render Circular Mask");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-    const bool useOffset = (g_cfg.pacing.offsetFps > 0.001);
     AppendMenuW(hMenu, MF_STRING | (g_cfg.pacing.enabled ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_PACING, L"Enable Frame Rate Limiter");
-    AppendMenuW(hMenu, MF_STRING | (useOffset ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_OFFSET, L"Apply -0.10 FPS Offset (Disable for Exact Lock)");
 
     const bool isHalf = (g_cfg.pacing.frameGenDivisor > 1.05);
     AppendMenuW(hMenu, MF_STRING | (!isHalf ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_RATE_1X, L"Rate: Automatic (Native Hz && Auto SSW)");
@@ -747,7 +730,7 @@ void CreateUiElements(HWND hwnd, HINSTANCE hInst) {
                                230, 28, 204, 18, hwnd, nullptr, hInst, nullptr);
     SetFont(g_hLblHz, g_hFontNormal);
 
-    g_hLblCap = CreateWindowExW(0, L"STATIC", L"Active Cap: Armed (Exact Lock)",
+    g_hLblCap = CreateWindowExW(0, L"STATIC", L"Active Cap: Armed (-0.10 FPS)",
                                 WS_CHILD | WS_VISIBLE | SS_LEFT,
                                 30, 50, 195, 18, hwnd, nullptr, hInst, nullptr);
     SetFont(g_hLblCap, g_hFontNormal);
@@ -819,15 +802,10 @@ void CreateUiElements(HWND hwnd, HINSTANCE hInst) {
                                       15, 424, 434, 114, hwnd, nullptr, hInst, nullptr);
     SetFont(hGrpPacing, g_hFontBold);
 
-    g_hChkPacing = CreateWindowExW(0, L"BUTTON", L"Enable Frame Rate Limiter",
-                                   WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                   30, 446, 200, 20, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_CHECK_PACING)), hInst, nullptr);
-    SetFont(g_hChkPacing, g_hFontNormal);
-
-    g_hChkOffset = CreateWindowExW(0, L"BUTTON", L"-0.10 FPS Offset (Legacy)",
-                                   WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                   242, 446, 192, 20, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_CHECK_OFFSET)), hInst, nullptr);
-    SetFont(g_hChkOffset, g_hFontNormal);
+    HWND hLblPacingStatus = CreateWindowExW(0, L"STATIC", L"Pacing is Always Active (-0.10 FPS offset below refresh target).",
+                                            WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                            30, 446, 404, 18, hwnd, nullptr, hInst, nullptr);
+    SetFont(hLblPacingStatus, g_hFontNormal);
 
     g_hRadio1x = CreateWindowExW(0, L"BUTTON", L"Automatic (Recommended - Native Hz && Auto SSW detection)",
                                  WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
@@ -892,24 +870,14 @@ void CreateUiElements(HWND hwnd, HINSTANCE hInst) {
             L"\x2022 Writes an early depth/stencil rejection mask over the outer corners of the eye buffer that fall outside the visible optical aperture.\r\n"
             L"\x2022 Saves GPU rasterization and pixel shader bandwidth without affecting the visible field of view.");
 
-        AttachControlTooltip(hwnd, g_hChkPacing,
-            L"Frame Rate Limiter (Compositor Edge-Locked Pacing):\r\n"
-            L"\x2022 Anchors frame delivery slightly ahead of the VR runtime's VSync wakeup using high-resolution waitable timers and spin-wait precision.\r\n"
-            L"\x2022 Uncheck to pass frames straight through for external limiter / baseline A-B testing (e.g., RTSS).");
-
-        AttachControlTooltip(hwnd, g_hChkOffset,
-            L"Fractional -0.10 FPS Offset:\r\n"
-            L"\x2022 Unchecked (Recommended): Uses exact refresh lock (e.g., 45.00 / 90.00 FPS) to prevent periodic VSync beat against SSW/compositor clocks.\r\n"
-            L"\x2022 Checked: Subtracts 0.10 FPS (e.g., 44.90 / 89.90 FPS) for non-blocking free-run throttling.");
-
         AttachControlTooltip(hwnd, g_hRadio1x,
             L"Automatic Refresh Rate Tracking:\r\n"
-            L"\x2022 Locks frame delivery to the active HMD refresh rate (e.g., 90.00 FPS at 90 Hz, 120.00 FPS at 120 Hz) for flat frame times.\r\n"
-            L"\x2022 Automatically detects active motion reprojection / half-rate synthesis and adjusts the target cap dynamically (e.g., 45.00 FPS at 90 Hz).");
+            L"\x2022 Locks frame delivery to -0.10 FPS below the active HMD refresh rate (e.g., 89.90 FPS at 90 Hz, 119.90 FPS at 120 Hz) for flat frame times.\r\n"
+            L"\x2022 Automatically detects active motion reprojection / half-rate synthesis and adjusts the target cap dynamically (e.g., 44.90 FPS at 90 Hz).");
 
         AttachControlTooltip(hwnd, g_hRadioHalf,
             L"Manual Half Refresh Rate Lock (Hz / 2):\r\n"
-            L"\x2022 Forces the frame rate limiter to half of the HMD refresh rate (e.g., 45.00 FPS at 90 Hz, 60.00 FPS at 120 Hz).\r\n"
+            L"\x2022 Forces the frame rate limiter to half of the HMD refresh rate minus 0.10 FPS (e.g., 44.90 FPS at 90 Hz, 59.90 FPS at 120 Hz).\r\n"
             L"\x2022 Useful for demanding titles where maintaining a locked half-rate cadence prevents transitions between full and half refresh rates.");
 
         const wchar_t* kScreenshotTip =
@@ -1021,18 +989,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     UpdateTelemetryDisplay(true);
                     break;
 
-                case ID_CHECK_PACING:
-                    g_cfg.pacing.enabled = (SendMessageW(g_hChkPacing, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    SaveAndPropagate();
-                    UpdateTelemetryDisplay(true);
-                    break;
-
-                case ID_CHECK_OFFSET:
-                    g_cfg.pacing.offsetFps = (SendMessageW(g_hChkOffset, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 0.10 : 0.0;
-                    SaveAndPropagate();
-                    UpdateTelemetryDisplay(true);
-                    break;
-
                 case ID_RADIO_1X:
                 case ID_TRAY_RATE_1X:
                     g_cfg.pacing.frameGenDivisor = 1.0;
@@ -1114,12 +1070,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
                 case ID_TRAY_PACING:
                     g_cfg.pacing.enabled = !g_cfg.pacing.enabled;
-                    SaveAndPropagate();
-                    UpdateTelemetryDisplay(true);
-                    break;
-
-                case ID_TRAY_OFFSET:
-                    g_cfg.pacing.offsetFps = (g_cfg.pacing.offsetFps > 0.001) ? 0.0 : 0.10;
                     SaveAndPropagate();
                     UpdateTelemetryDisplay(true);
                     break;
@@ -1206,7 +1156,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_cfg.mask.segments = 256;
     g_cfg.ffr.innerRadius = 0.60f;
     g_cfg.ffr.openxrEnabled = g_cfg.ffr.enabled;
-    g_cfg.pacing.offsetFps = (g_cfg.pacing.offsetFps > 0.001) ? 0.10 : 0.0;
+    g_cfg.pacing.enabled = true;
+    g_cfg.pacing.offsetFps = 0.10;
     if (g_cfg.pacing.frameGenDivisor > 1.05) {
         g_cfg.pacing.frameGenDivisor = 2.0;
     } else {

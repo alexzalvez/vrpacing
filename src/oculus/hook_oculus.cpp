@@ -641,12 +641,7 @@ ovrResult __cdecl Hooked_ovrWaitToBeginFrame(ovrSession session, long long frame
             g_limiter.ResetPhase();
         }
     };
-    auto finishTelemetry = [&](int64_t waitStartQpc) {
-        LARGE_INTEGER afterWaitQpc{};
-        QueryPerformanceCounter(&afterWaitQpc);
-        if (g_cfg.pacing.enabled) {
-            g_limiter.RecordRuntimeWait(waitStartQpc, afterWaitQpc.QuadPart);
-        }
+    auto finishTelemetry = [&]() {
         const int32_t vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
         g_shm.UpdateSessionTelemetry(L"LibOVR", hz, targetFps,
                                      hz, 0u, vrsStatus, 0,
@@ -655,10 +650,8 @@ ovrResult __cdecl Hooked_ovrWaitToBeginFrame(ovrSession session, long long frame
     };
 
     preparePacing();
-    LARGE_INTEGER beforeWaitQpc{};
-    QueryPerformanceCounter(&beforeWaitQpc);
     ovrResult res = g_origWaitToBeginFrame(session, frameIndex);
-    finishTelemetry(beforeWaitQpc.QuadPart);
+    finishTelemetry();
     return res;
 }
 
@@ -716,14 +709,7 @@ ovrResult SubmitFrameInternal(ovrSubmitFrameFn origFn,
         } else {
             g_limiter.ResetPhase();
         }
-        LARGE_INTEGER beforeWaitQpc{};
-        QueryPerformanceCounter(&beforeWaitQpc);
         ovrResult res = callOrig();
-        LARGE_INTEGER afterWaitQpc{};
-        QueryPerformanceCounter(&afterWaitQpc);
-        if (g_cfg.pacing.enabled) {
-            g_limiter.RecordRuntimeWait(beforeWaitQpc.QuadPart, afterWaitQpc.QuadPart);
-        }
         const int32_t vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
         g_shm.UpdateSessionTelemetry(L"LibOVR (VDXR)", hz, targetFps,
                                      hz, 0u, vrsStatus, 0,

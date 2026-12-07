@@ -40,7 +40,7 @@ struct Vrs12Config {
 
 struct PacingConfig {
     bool enabled = true;
-    double offsetFps = 0.0;
+    double offsetFps = 0.1;
     double frameGenDivisor = 1.0;
     double afrMultiplier = 1.0;
     double hzOverride = 0.0;

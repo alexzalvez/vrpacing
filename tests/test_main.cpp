@@ -70,6 +70,9 @@ void TestLimiterMath() {
     const int64_t ticks = vrpacing::ComputeFramePeriodTicks(90.0, 9000000);
     Check(ticks == 100000, "limiter: exact ticks");
 
+    const int64_t ceilTicks = vrpacing::ComputeFramePeriodTicks(44.9, 10000000);
+    Check(ceilTicks == 222718, "limiter: fractional period rounds up so FPS never exceeds cap");
+
     const int64_t next = vrpacing::AdvanceDeadlineNoDrift(1000, 5000, 1000);
     Check(next >= 5000, "limiter: drift-free resync");
 
@@ -78,20 +81,22 @@ void TestLimiterMath() {
     const int64_t nextGrid = vrpacing::AdvanceDeadlineNoDrift(slightLate, 2800, 1000);
     Check(nextGrid == 3000, "limiter: next frame stays aligned to cadence grid");
 
-    // Conditional compositor edge-locking tests (1 tick = 1 us, period = 22222 us, lead = 750 us)
-    const int64_t periodUs = 22222;
-    const int64_t leadUs = 750;
-    const int64_t firstFree = vrpacing::ComputeNextLimiterDeadline(0, 100000, periodUs, false, 0, leadUs);
-    Check(firstFree == 122222, "limiter: initial free-run schedules exactly one period ahead");
+    // Atomic strict upper-bound clock tests (1 tick = 1 us, period = 22272 us)
+    const int64_t periodUs = 22272;
+    const int64_t firstDeadline = vrpacing::ComputeAtomicDeadline(0, 100000, periodUs);
+    Check(firstDeadline == (100000 + periodUs), "limiter: initial atomic deadline schedules one period ahead");
 
-    const int64_t anchored = vrpacing::ComputeNextLimiterDeadline(100000, 108000, periodUs, true, 100000, leadUs);
-    Check(anchored == (100000 + periodUs - leadUs), "limiter: edge-lock anchors to runtime wait exit minus lead");
+    const int64_t onTime = vrpacing::ComputeAtomicDeadline(100000, 110000, periodUs);
+    Check(onTime == (100000 + periodUs), "limiter: on-time frame keeps zero-drift cadence");
 
-    const int64_t freeAfterEdge = vrpacing::ComputeNextLimiterDeadline(anchored, anchored + 5000, periodUs, false, 100000, leadUs);
-    Check(freeAfterEdge == (anchored + periodUs), "limiter: non-blocking frame preserves grid without subtracting lead");
+    const int64_t gameOverrun = vrpacing::ComputeAtomicDeadline(100000, 125000, periodUs);
+    Check(gameOverrun == 125000, "limiter: overrun clamps to now to avoid compressed <period catch-up");
 
-    const int64_t lateEdge = vrpacing::ComputeNextLimiterDeadline(100000, 130000, periodUs, true, 100000, leadUs);
-    Check(lateEdge == 130000, "limiter: late frame releases immediately without artificial sleep");
+    const int64_t normalWake = vrpacing::ClampPostWakeDeadline(122272, 122275, 250);
+    Check(normalWake == 122272, "limiter: normal spin wake jitter preserves zero-drift grid");
+
+    const int64_t preemptedWake = vrpacing::ClampPostWakeDeadline(122272, 124500, 250);
+    Check(preemptedWake == 124500, "limiter: OS preemption >0.25ms re-anchors post-wake deadline");
 }
 
 void TestHzTracker() {
