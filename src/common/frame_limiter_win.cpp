@@ -34,7 +34,7 @@ bool FrameLimiterWin::Initialize() {
         return false;
     }
     qpcFreq_ = freq.QuadPart;
-    spinMarginTicks_ = (std::max)(int64_t{1}, static_cast<int64_t>(std::llround(0.0015 * static_cast<double>(qpcFreq_))));
+    spinMarginTicks_ = (std::max)(int64_t{1}, static_cast<int64_t>(std::llround(0.0020 * static_cast<double>(qpcFreq_))));
     maxWakeOvershootTicks_ = (std::max)(int64_t{1}, static_cast<int64_t>(std::llround(0.00025 * static_cast<double>(qpcFreq_))));
     underCapTolTicks_ = (std::max)(int64_t{1}, static_cast<int64_t>(std::llround(0.0001 * static_cast<double>(qpcFreq_))));
 
@@ -82,6 +82,7 @@ void FrameLimiterWin::ResetPhase() {
 
 void FrameLimiterWin::ResetDiagnostics() {
     maxTimerWakeOvershootTicks_ = 0;
+    limiterFrames_ = 0;
     limiterUnderCapCount_ = 0;
 }
 
@@ -104,8 +105,8 @@ void FrameLimiterWin::WaitBeforeRuntime() {
     const int64_t ticksLeft = planned - now.QuadPart;
     if (ticksLeft > 0) {
         const double secLeft = static_cast<double>(ticksLeft) / static_cast<double>(qpcFreq_);
-        if (secLeft > 0.0020) {
-            const int64_t due100ns = static_cast<int64_t>((secLeft - 0.0015) * 1e7);
+        if (secLeft > 0.0025) {
+            const int64_t due100ns = static_cast<int64_t>((secLeft - 0.0020) * 1e7);
             if (due100ns > 0) {
                 const int64_t intendedTimerWake = planned - spinMarginTicks_;
                 LARGE_INTEGER due{};
@@ -133,8 +134,11 @@ void FrameLimiterWin::WaitBeforeRuntime() {
 
     nextDeadline_ = ClampPostWakeDeadline(planned, now.QuadPart, maxWakeOvershootTicks_);
 
-    if (prevExitQpc_ > 0 && (now.QuadPart - prevExitQpc_) < (periodTicks_ - underCapTolTicks_)) {
-        ++limiterUnderCapCount_;
+    if (prevExitQpc_ > 0) {
+        ++limiterFrames_;
+        if ((now.QuadPart - prevExitQpc_) < (periodTicks_ - underCapTolTicks_)) {
+            ++limiterUnderCapCount_;
+        }
     }
     prevExitQpc_ = now.QuadPart;
 }

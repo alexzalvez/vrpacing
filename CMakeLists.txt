@@ -43,6 +43,8 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
   set(VRPACING_LAYER_NAME "XR_APILAYER_ALEXZALVEZ_vrpacing_x86")
   set(VRPACING_LAYER_DLL_NAME "./VRPacingLayer32.dll")
   set(VRPACING_LAYER_JSON_NAME "VRPacingLayer32.json")
+  set(VRPACING_VK_LAYER_NAME "VK_LAYER_ALEXZALVEZ_vrpacing_x86")
+  set(VRPACING_VK_LAYER_JSON_NAME "VRPacingVulkanLayer32.json")
 else()
   set(VRPACING_IS_X86 FALSE)
   set(NVAPI_LIB "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvapi/amd64/nvapi64.lib")
@@ -54,6 +56,8 @@ else()
   set(VRPACING_LAYER_NAME "XR_APILAYER_ALEXZALVEZ_vrpacing")
   set(VRPACING_LAYER_DLL_NAME "./VRPacingLayer.dll")
   set(VRPACING_LAYER_JSON_NAME "VRPacingLayer.json")
+  set(VRPACING_VK_LAYER_NAME "VK_LAYER_ALEXZALVEZ_vrpacing")
+  set(VRPACING_VK_LAYER_JSON_NAME "VRPacingVulkanLayer.json")
 endif()
 
 add_library(vrpacing_core STATIC
@@ -87,6 +91,7 @@ if(WIN32)
 
   add_library(VRPacingLayer SHARED
     src/openxr/layer.cpp
+    src/openxr/vulkan_layer.cpp
     src/openxr/layer_dllmain.cpp
     src/gfx/d3d11_helper.cpp
     src/gfx/smaa_pass_d3d11.cpp
@@ -140,6 +145,12 @@ if(WIN32)
   configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/src/openxr/VRPacingLayer.json.in
     ${CMAKE_CURRENT_BINARY_DIR}/${VRPACING_LAYER_JSON_NAME}
+    @ONLY
+  )
+
+  configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/openxr/VRPacingVulkanLayer.json.in
+    ${CMAKE_CURRENT_BINARY_DIR}/${VRPACING_VK_LAYER_JSON_NAME}
     @ONLY
   )
 endif()

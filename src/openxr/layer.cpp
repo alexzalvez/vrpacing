@@ -35,6 +35,7 @@
 #include "common/config_json.h"
 #include "common/frame_limiter_win.h"
 #include "common/logging_win.h"
+#include "common/pacing_stats.h"
 #include "common/shared_memory_win.h"
 #include "common/visibility_mask.h"
 #include "common/vrs_filter.h"
@@ -42,6 +43,7 @@
 #include "gfx/d3d12_upscaler_bridge.h"
 #include "gfx/vrs_foveated_d3d11.h"
 #include "gfx/vrs_foveated_d3d12.h"
+#include "openxr/vulkan_layer.h"
 #include "vrpacing/frame_limiter_math.h"
 #include "vrpacing/hz_tracker.h"
 
@@ -142,15 +144,97 @@ int g_vrsLastDebugMode = -1;
 
 struct OpenXrPacingDiagnostics {
     uint64_t runtimeUnderCapCount = 0;
+    uint64_t hmdFrames = 0;
     uint64_t hmdDroppedSlots = 0;
+    double hmdMaxGapMs = 0.0;
+    double lastDisplayPeriodMs = 0.0;
+    double lastExpectedPeriodMs = 0.0;
+    double endTargetPeriodMs = 0.0;
+    int64_t qpcFreq = 0;
+    int64_t lastEndFrameQpc = 0;
+    bool warmupReady = false;
     XrTime prevPredictedDisplayTime = 0;
+    FrameIntervalStats endFrameStats;
 
     void Reset() {
         runtimeUnderCapCount = 0;
+        hmdFrames = 0;
         hmdDroppedSlots = 0;
+        hmdMaxGapMs = 0.0;
+        lastDisplayPeriodMs = 0.0;
+        lastExpectedPeriodMs = 0.0;
+        endTargetPeriodMs = 0.0;
+        lastEndFrameQpc = 0;
+        warmupReady = false;
         prevPredictedDisplayTime = 0;
+        endFrameStats.Reset();
     }
 } g_xrPacingDiag;
+
+void SetOpenXrSessionActive(bool active) {
+    g_openXrSessionActive.store(active, std::memory_order_relaxed);
+    GetOpenXrVulkanSync().openXrSessionActive.store(active, std::memory_order_relaxed);
+}
+
+void RecordOpenXrEndFrameTiming() {
+    if (!g_xrPacingDiag.warmupReady) {
+        g_xrPacingDiag.lastEndFrameQpc = 0;
+        return;
+    }
+    if (GetOpenXrVulkanSync().vulkanPresentActive.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (g_xrPacingDiag.qpcFreq == 0) {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        g_xrPacingDiag.qpcFreq = f.QuadPart;
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    if (g_xrPacingDiag.qpcFreq > 0 && g_xrPacingDiag.lastEndFrameQpc > 0) {
+        const double dtMs = (static_cast<double>(now.QuadPart - g_xrPacingDiag.lastEndFrameQpc) * 1000.0) /
+                            static_cast<double>(g_xrPacingDiag.qpcFreq);
+        g_xrPacingDiag.endFrameStats.AddSample(dtMs, g_xrPacingDiag.endTargetPeriodMs);
+    }
+    g_xrPacingDiag.lastEndFrameQpc = now.QuadPart;
+}
+
+void FlushOpenXrDiagnosticsLog() {
+    if (IsCurrentProcessBlacklisted() || g_limiter.QpcFrequency() <= 0) {
+        return;
+    }
+    const auto endSum = g_xrPacingDiag.endFrameStats.ComputeSummary();
+    if (g_xrPacingDiag.hmdFrames == 0 && endSum.frames == 0 && g_limiter.GetLimiterFrames() == 0) {
+        return;
+    }
+
+    const double dropPct = (g_xrPacingDiag.hmdFrames > 0)
+        ? ((static_cast<double>(g_xrPacingDiag.hmdDroppedSlots) * 100.0) / static_cast<double>(g_xrPacingDiag.hmdFrames))
+        : 0.0;
+
+    char diagBuf[384]{};
+    std::snprintf(diagBuf, sizeof(diagBuf),
+                  "OpenXR Pacing Diagnostics: MaxTimerWakeOvershootUs=%.1f | LimiterUnderCap=%llu/%llu | RuntimeUnderCap=%llu | HmdDropped=%llu/%llu (%.2f%%, MaxGap=%.1fms, Period=%.1f/%.1fms) | EndFrame(n=%llu, Avg=%.2fms, p99=%.1fms, 1%%Low=%.1f, OnBudget=%.1f%%)",
+                  g_limiter.GetMaxTimerWakeOvershootUs(),
+                  static_cast<unsigned long long>(g_limiter.GetLimiterUnderCapCount()),
+                  static_cast<unsigned long long>(g_limiter.GetLimiterFrames()),
+                  static_cast<unsigned long long>(g_xrPacingDiag.runtimeUnderCapCount),
+                  static_cast<unsigned long long>(g_xrPacingDiag.hmdDroppedSlots),
+                  static_cast<unsigned long long>(g_xrPacingDiag.hmdFrames),
+                  dropPct,
+                  g_xrPacingDiag.hmdMaxGapMs,
+                  g_xrPacingDiag.lastDisplayPeriodMs,
+                  g_xrPacingDiag.lastExpectedPeriodMs,
+                  static_cast<unsigned long long>(endSum.frames),
+                  endSum.avgMs,
+                  endSum.p99Ms,
+                  endSum.onePercentLowFps,
+                  endSum.onBudgetPct);
+    LogMessage(LogLevel::Info, diagBuf);
+    g_xrPacingDiag.Reset();
+    g_limiter.ResetDiagnostics();
+    g_limiter.ResetPhase();
+}
 
 std::atomic<uint64_t> g_visMaskCallsD3D11{ 0 };
 
@@ -563,10 +647,14 @@ XrResult XRAPI_CALL Impl_xrCreateSession(XrInstance instance, const XrSessionCre
         g_limiter.ResetDiagnostics();
         g_limiter.ResetPhase();
 
+        auto& vkSync = GetOpenXrVulkanSync();
+        vkSync.vulkanPresentActive.store(false, std::memory_order_relaxed);
+        vkSync.openXrOwnsDxPipeline.store((g_d3d11Device || g_d3d12Device), std::memory_order_relaxed);
+
         if (g_d3d11Device && !IsCurrentProcessBlacklisted()) {
-            g_openXrSessionActive.store(true, std::memory_order_relaxed);
+            SetOpenXrSessionActive(true);
         } else if (!IsCurrentProcessBlacklisted()) {
-            g_openXrSessionActive.store(true, std::memory_order_relaxed);
+            SetOpenXrSessionActive(true);
 #ifdef _WIN64
             const bool isVdxrPresent = (GetModuleHandleW(L"VirtualDesktop.LibOVRRT64_1.dll") != nullptr);
 #else
@@ -607,26 +695,17 @@ XrResult XRAPI_CALL Impl_xrDestroySession(XrSession session) {
     g_vrsLastDebugMode = -1;
     g_swapchains.clear();
     g_openXrD3D11Active.store(false, std::memory_order_relaxed);
-    g_openXrSessionActive.store(false, std::memory_order_relaxed);
+    SetOpenXrSessionActive(false);
+    GetOpenXrVulkanSync().openXrOwnsDxPipeline.store(false, std::memory_order_relaxed);
+    GetOpenXrVulkanSync().vulkanPresentActive.store(false, std::memory_order_relaxed);
     g_vdxrBridgeStandby.store(false, std::memory_order_relaxed);
     g_vdxrBridgeActive.store(false, std::memory_order_relaxed);
     g_vdxrWarmupFrames.store(0, std::memory_order_relaxed);
     if (g_shm.IsOpenXrD3D11ActiveForCurrentProcess()) {
         g_shm.SetOpenXrD3D11Pid(0);
     }
-    if (!IsCurrentProcessBlacklisted() && g_limiter.QpcFrequency() > 0) {
-        char diagBuf[256]{};
-        std::snprintf(diagBuf, sizeof(diagBuf),
-                      "OpenXR Pacing Diagnostics: MaxTimerWakeOvershootUs=%.1f | LimiterUnderCap=%llu | RuntimeUnderCap=%llu | HmdDroppedSlots=%llu",
-                      g_limiter.GetMaxTimerWakeOvershootUs(),
-                      static_cast<unsigned long long>(g_limiter.GetLimiterUnderCapCount()),
-                      static_cast<unsigned long long>(g_xrPacingDiag.runtimeUnderCapCount),
-                      static_cast<unsigned long long>(g_xrPacingDiag.hmdDroppedSlots));
-        LogMessage(LogLevel::Info, diagBuf);
-        g_xrPacingDiag.Reset();
-        g_limiter.ResetDiagnostics();
-        g_limiter.ResetPhase();
-    }
+    FlushOpenXrDiagnosticsLog();
+    ShutdownVulkanPacingStats();
     if (g_activeSession == session) {
         g_activeSession = XR_NULL_HANDLE;
     }
@@ -642,6 +721,9 @@ XrResult XRAPI_CALL Impl_xrDestroyInstance(XrInstance instance) {
     if (g_d3d12Device) {
         VrsFoveatedD3D12::Instance().Shutdown("DestroyInstance");
     }
+    FlushOpenXrDiagnosticsLog();
+    ShutdownVulkanPacingStats();
+    SetOpenXrSessionActive(false);
     if (g_nextDestroyInstance) {
         return g_nextDestroyInstance(instance);
     }
@@ -1208,7 +1290,8 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
     }
     s_lastMaskState = curMaskState;
 
-    if (!g_d3d11Device && !g_vdxrBridgeActive.load(std::memory_order_relaxed)) {
+    auto& vkSync = GetOpenXrVulkanSync();
+    if (!g_d3d11Device && !g_vdxrBridgeActive.load(std::memory_order_relaxed) && !vkSync.vulkanPresentActive.load(std::memory_order_relaxed)) {
         XrResult res = g_nextWaitFrame(session, info, state);
         if (XR_SUCCEEDED(res) && state && state->predictedDisplayTime > 0) {
             g_lastPredictedDisplayTime.store(state->predictedDisplayTime, std::memory_order_relaxed);
@@ -1228,6 +1311,7 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
         LARGE_INTEGER f{};
         QueryPerformanceFrequency(&f);
         s_qpcFreq = f.QuadPart;
+        g_xrPacingDiag.qpcFreq = f.QuadPart;
     }
 
     const bool manualSubRate = (g_cfg.pacing.frameGenDivisor > 1.05);
@@ -1240,19 +1324,34 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
     const bool panelAlreadyHalf = (s_panelHz <= 60.5);
     const double effectiveHz = (!manualSubRate && !panelAlreadyHalf && s_sswHalfRateActive) ? (s_panelHz * 0.5) : s_panelHz;
     const double hz = (g_cfg.pacing.hzOverride > 0.0) ? g_cfg.pacing.hzOverride : effectiveHz;
-    double targetFps = 0.0;
+    const double activeDivisor = (manualSubRate && panelAlreadyHalf) ? 1.0 : g_cfg.pacing.frameGenDivisor;
+    const double reportedRawHz = (s_panelHz <= 60.5) ? (s_panelHz * 2.0) : s_panelHz;
+    const uint32_t reportedSsw = (s_sswHalfRateActive || (s_panelHz <= 60.5) || manualSubRate) ? 1u : 0u;
+    const bool vulkanOwnsPacing = (!g_d3d11Device && !g_d3d12Device && vkSync.vulkanPresentActive.load(std::memory_order_relaxed));
 
-    if (g_cfg.pacing.enabled && s_warmupFrames >= 30) {
+    vkSync.resolvedHz.store(hz, std::memory_order_relaxed);
+    vkSync.resolvedDivisor.store(activeDivisor, std::memory_order_relaxed);
+    vkSync.rawPanelHz.store(reportedRawHz, std::memory_order_relaxed);
+    vkSync.sswActive.store(reportedSsw, std::memory_order_relaxed);
+
+    double targetFps = 0.0;
+    g_xrPacingDiag.warmupReady = (s_warmupFrames >= 30);
+
+    if (!vulkanOwnsPacing && g_cfg.pacing.enabled && s_warmupFrames >= 30) {
         LimitInputs lim{};
         lim.hz = hz;
         lim.offsetFps = g_cfg.pacing.offsetFps;
-        lim.frameGenDivisor = (manualSubRate && panelAlreadyHalf) ? 1.0 : g_cfg.pacing.frameGenDivisor;
+        lim.frameGenDivisor = activeDivisor;
         lim.afrMultiplier = g_cfg.pacing.afrMultiplier;
         targetFps = ComputeTargetFps(lim);
+        g_xrPacingDiag.endTargetPeriodMs = (targetFps > 1.0) ? (1000.0 / targetFps) : 0.0;
         g_limiter.SetTargetFps(targetFps);
         g_limiter.WaitBeforeRuntime();
-    } else if (!g_cfg.pacing.enabled) {
-        g_limiter.ResetPhase();
+    } else {
+        g_xrPacingDiag.endTargetPeriodMs = (hz > 10.0) ? (1000.0 / (hz / activeDivisor)) : 0.0;
+        if (!g_cfg.pacing.enabled || vulkanOwnsPacing) {
+            g_limiter.ResetPhase();
+        }
     }
 
     XrResult res = g_nextWaitFrame(session, info, state);
@@ -1276,13 +1375,21 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
                 }
             }
             if (state->predictedDisplayTime > 0) {
-                const double divisor = (manualSubRate && (s_panelHz <= 60.5)) ? 1.0 : g_cfg.pacing.frameGenDivisor;
-                const double effectiveDisplayHz = (hz > 10.0) ? (hz / divisor) : (1e9 / static_cast<double>(state->predictedDisplayPeriod));
+                const double effectiveDisplayHz = (hz > 10.0) ? (hz / activeDivisor) : (1e9 / static_cast<double>(state->predictedDisplayPeriod));
                 const int64_t expectedPeriodNs = (effectiveDisplayHz > 1.0) ? static_cast<int64_t>(std::llround(1e9 / effectiveDisplayHz)) : 0;
+                g_xrPacingDiag.lastDisplayPeriodMs = static_cast<double>(state->predictedDisplayPeriod) * 1e-6;
+                g_xrPacingDiag.lastExpectedPeriodMs = static_cast<double>(expectedPeriodNs) * 1e-6;
                 if (s_warmupFrames >= 30 && g_xrPacingDiag.prevPredictedDisplayTime > 0 && expectedPeriodNs > 0) {
                     const int64_t displayDeltaNs = state->predictedDisplayTime - g_xrPacingDiag.prevPredictedDisplayTime;
-                    if (displayDeltaNs > static_cast<int64_t>(static_cast<double>(expectedPeriodNs) * 1.5) && displayDeltaNs < 250000000LL) {
-                        ++g_xrPacingDiag.hmdDroppedSlots;
+                    if (displayDeltaNs > 0 && displayDeltaNs < 250000000LL) {
+                        ++g_xrPacingDiag.hmdFrames;
+                        const double gapMs = static_cast<double>(displayDeltaNs) * 1e-6;
+                        if (gapMs > g_xrPacingDiag.hmdMaxGapMs) {
+                            g_xrPacingDiag.hmdMaxGapMs = gapMs;
+                        }
+                        if (displayDeltaNs > static_cast<int64_t>(static_cast<double>(expectedPeriodNs) * 1.5)) {
+                            ++g_xrPacingDiag.hmdDroppedSlots;
+                        }
                     }
                 }
                 g_xrPacingDiag.prevPredictedDisplayTime = state->predictedDisplayTime;
@@ -1294,7 +1401,7 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
         if (s_lastWaitExitQpc > 0) {
             const int64_t exitDeltaTicks = afterWaitQpc.QuadPart - s_lastWaitExitQpc;
             const double dt = static_cast<double>(exitDeltaTicks) / static_cast<double>(s_qpcFreq);
-            if (g_cfg.pacing.enabled && s_warmupFrames >= 30 && g_limiter.PeriodTicks() > 0) {
+            if (!vulkanOwnsPacing && g_cfg.pacing.enabled && s_warmupFrames >= 30 && g_limiter.PeriodTicks() > 0) {
                 const int64_t tolTicks = (std::max)(int64_t{1}, static_cast<int64_t>(std::llround(0.0001 * static_cast<double>(s_qpcFreq))));
                 if (exitDeltaTicks < (g_limiter.PeriodTicks() - tolTicks)) {
                     ++g_xrPacingDiag.runtimeUnderCapCount;
@@ -1347,32 +1454,32 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
         s_lastWaitExitQpc = afterWaitQpc.QuadPart;
     }
 
-    const wchar_t* apiLabel = g_d3d11Device ? L"OpenXR (D3D11)" : (g_d3d12Use11On12 ? L"OpenXR (D3D12)" : L"OpenXR (VDXR Bridge)");
-    int32_t vrsStatus = 0;
-    if (IsOpenCompositeActive() || IsCurrentProcessVrsAutoExcluded()) {
-        vrsStatus = -1;
-    } else if (g_d3d12Device) {
-        const int32_t st12 = VrsFoveatedD3D12::Instance().GetVrsStatus();
-        vrsStatus = (st12 > 0) ? 2 : st12;
-    } else if (g_d3d11Device) {
-        vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
-    }
+    if (!vulkanOwnsPacing) {
+        const wchar_t* apiLabel = g_d3d11Device ? L"OpenXR (D3D11)" : (g_d3d12Use11On12 ? L"OpenXR (D3D12)" : L"OpenXR (VDXR Bridge)");
+        int32_t vrsStatus = 0;
+        if (IsOpenCompositeActive() || IsCurrentProcessVrsAutoExcluded()) {
+            vrsStatus = -1;
+        } else if (g_d3d12Device) {
+            const int32_t st12 = VrsFoveatedD3D12::Instance().GetVrsStatus();
+            vrsStatus = (st12 > 0) ? 2 : st12;
+        } else if (g_d3d11Device) {
+            vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
+        }
 
-    int32_t maskStatus = 0;
-    if (IsOpenCompositeActive()) {
-        maskStatus = -1;
-    } else if (!g_cfg.mask.enabled) {
-        maskStatus = 0;
-    } else {
-        maskStatus = g_maskWasActiveInSession.load(std::memory_order_relaxed) ? 1 : 0;
+        int32_t maskStatus = 0;
+        if (IsOpenCompositeActive()) {
+            maskStatus = -1;
+        } else if (!g_cfg.mask.enabled) {
+            maskStatus = 0;
+        } else {
+            maskStatus = g_maskWasActiveInSession.load(std::memory_order_relaxed) ? 1 : 0;
+        }
+        g_shm.UpdateSessionTelemetry(apiLabel, hz, targetFps,
+                                     reportedRawHz, reportedSsw,
+                                     vrsStatus, maskStatus,
+                                     g_lastInW, g_lastInH, g_lastOutW, g_lastOutH,
+                                     g_lastFormat, g_upscaleStatus, g_lastHResult);
     }
-    const double reportedRawHz = (s_panelHz <= 60.5) ? (s_panelHz * 2.0) : s_panelHz;
-    const uint32_t reportedSsw = (s_sswHalfRateActive || (s_panelHz <= 60.5) || manualSubRate) ? 1u : 0u;
-    g_shm.UpdateSessionTelemetry(apiLabel, hz, targetFps,
-                                 reportedRawHz, reportedSsw,
-                                 vrsStatus, maskStatus,
-                                 g_lastInW, g_lastInH, g_lastOutW, g_lastOutH,
-                                 g_lastFormat, g_upscaleStatus, g_lastHResult);
     return res;
 }
 
@@ -1428,7 +1535,7 @@ XrResult XRAPI_CALL Impl_xrEndFrame(XrSession session, const XrFrameEndInfo* fra
                         GetModuleHandleW(L"LibPVRRT32_1_X.dll")) {
 #endif
                         g_vdxrBridgeStandby.store(false, std::memory_order_relaxed);
-                        g_openXrSessionActive.store(true, std::memory_order_relaxed);
+                        SetOpenXrSessionActive(true);
                         g_vdxrBridgeActive.store(true, std::memory_order_relaxed);
                         EnsureHookDllLoadedForVdxrBridge();
                     } else if (frames >= 300) {
@@ -1436,12 +1543,16 @@ XrResult XRAPI_CALL Impl_xrEndFrame(XrSession session, const XrFrameEndInfo* fra
                     }
                 }
             }
-            return g_nextEndFrame(session, frameEndInfo);
+            const XrResult endRes = g_nextEndFrame(session, frameEndInfo);
+            RecordOpenXrEndFrameTiming();
+            return endRes;
         }
     }
 
     if (IsCurrentProcessBlacklisted() || !frameEndInfo || frameEndInfo->layerCount == 0 || !frameEndInfo->layers) {
-        return g_nextEndFrame(session, frameEndInfo);
+        const XrResult endRes = g_nextEndFrame(session, frameEndInfo);
+        RecordOpenXrEndFrameTiming();
+        return endRes;
     }
 
     if (g_d3d11Device && g_d3d11Context) {
@@ -1552,7 +1663,9 @@ XrResult XRAPI_CALL Impl_xrEndFrame(XrSession session, const XrFrameEndInfo* fra
 
     XrFrameEndInfo modified = *frameEndInfo;
     modified.layers = remapped.data();
-    return g_nextEndFrame(session, &modified);
+    const XrResult endRes = g_nextEndFrame(session, &modified);
+    RecordOpenXrEndFrameTiming();
+    return endRes;
 }
 
 void ResolveProcPointers(XrInstance instance) {

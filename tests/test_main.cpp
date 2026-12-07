@@ -10,6 +10,7 @@
 #include "vrpacing/mask_geometry.h"
 #include "vrpacing/shared_state.h"
 #include "vrpacing/telemetry_advisor.h"
+#include "common/pacing_stats.h"
 #ifdef _WIN32
 #include "common/vrs_filter.h"
 #endif
@@ -174,6 +175,22 @@ void TestTelemetryAdvisorMode() {
     Check(sm.onePercentLowFps < 10.0, "advisor: session 1% low reflects real hitch");
 }
 
+void TestPacingStats() {
+    vrpacing::FrameIntervalStats stats;
+    for (int i = 0; i < 99; ++i) {
+        stats.AddSample(22.27, 22.27);
+    }
+    stats.AddSample(21.90, 22.27);
+    stats.AddSample(33.30, 22.27);
+    stats.AddSample(400.0, 22.27);
+
+    const auto sum = stats.ComputeSummary();
+    Check(sum.frames == 101, "pacing_stats: accumulates valid samples ignoring >250ms stalls");
+    Check(sum.underCap == 1, "pacing_stats: counts under-cap intervals below targetPeriod - 0.1ms");
+    Check(sum.onBudgetPct >= 98.5 && sum.onBudgetPct <= 99.5, "pacing_stats: exact OnBudget%");
+    Check(sum.p99Ms >= 33.2 && sum.p99Ms <= 33.4, "pacing_stats: captures p99 hitch");
+}
+
 #ifdef _WIN32
 void TestVrsFilter() {
     vrpacing::VrsFilterInput in{};
@@ -220,6 +237,7 @@ int main() {
         TestHzTracker();
         TestSharedStateAbi();
         TestTelemetryAdvisorMode();
+        TestPacingStats();
 #ifdef _WIN32
         TestVrsFilter();
 #endif

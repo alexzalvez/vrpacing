@@ -39,7 +39,7 @@ jobs:
         run: |
           $out = "dist/x64"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          foreach ($file in @("VRPacingLayer.dll", "VRPacingHook.dll", "VRPacingTray.exe", "VRPacingLayer.json")) {
+          foreach ($file in @("VRPacingLayer.dll", "VRPacingHook.dll", "VRPacingTray.exe", "VRPacingLayer.json", "VRPacingVulkanLayer.json")) {
               $found = Get-ChildItem -Path "build/windows-release" -Filter $file -Recurse | Select-Object -First 1
               if (-not $found) { throw "Missing compiled binary $file in build/windows-release" }
               Copy-Item $found.FullName -Destination $out
@@ -85,7 +85,7 @@ jobs:
         run: |
           $out = "dist/x86"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          foreach ($file in @("VRPacingLayer32.dll", "VRPacingHook32.dll", "VRPacingInjector32.exe", "VRPacingLayer32.json")) {
+          foreach ($file in @("VRPacingLayer32.dll", "VRPacingHook32.dll", "VRPacingInjector32.exe", "VRPacingLayer32.json", "VRPacingVulkanLayer32.json")) {
               $found = Get-ChildItem -Path "build/windows-release-x86" -Filter $file -Recurse | Select-Object -First 1
               if (-not $found) { throw "Missing compiled binary $file in build/windows-release-x86" }
               Copy-Item $found.FullName -Destination $out
