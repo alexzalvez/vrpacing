@@ -3,8 +3,8 @@
   "layer": {
     "name": "@VRPACING_VK_LAYER_NAME@",
     "type": "GLOBAL",
-    "library_path": "@VRPACING_LAYER_DLL_NAME@",
-    "api_version": "1.3.0",
+    "library_path": "@VRPACING_VK_LAYER_DLL_NAME@",
+    "api_version": "1.4.0",
     "implementation_version": "1",
     "description": "VRPacing Vulkan implicit pacing layer for decoupled VR renderers",
     "functions": {
