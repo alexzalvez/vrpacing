@@ -34,8 +34,8 @@ bool FrameLimiterWin::Initialize() {
         return false;
     }
     qpcFreq_ = freq.QuadPart;
-    leadMarginTicks_ = (std::max)<int64_t>(1, static_cast<int64_t>(std::llround(0.00075 * static_cast<double>(qpcFreq_))));
-    blockingThresholdTicks_ = (std::max)<int64_t>(1, static_cast<int64_t>(std::llround(0.00035 * static_cast<double>(qpcFreq_))));
+    leadMarginTicks_ = (std::max)(int64_t{1}, static_cast<int64_t>(std::llround(0.00075 * static_cast<double>(qpcFreq_))));
+    blockingThresholdTicks_ = (std::max)(int64_t{1}, static_cast<int64_t>(std::llround(0.00035 * static_cast<double>(qpcFreq_))));
 
 #ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
 #ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
