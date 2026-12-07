@@ -59,7 +59,7 @@ public:
             shared_->version = kSharedStateVersion;
             shared_->flags = kFlagEnabled | kFlagUpscalingEnabled | kFlagPacingEnabled | kFlagTelemetryActive;
             shared_->frameGenDivisor = 1.0;
-            shared_->offsetFps = 0.10;
+            shared_->offsetFps = 0.0;
             wcscpy_s(shared_->activeApi, L"Idle");
             wcscpy_s(shared_->hookedProcess, L"None");
         }
@@ -110,8 +110,7 @@ public:
 
         const uint32_t flags = shared_->flags;
         cfg.enabled = (flags & kFlagEnabled) != 0;
-        cfg.pacing.enabled = cfg.enabled;
-        shared_->flags |= kFlagPacingEnabled;
+        cfg.pacing.enabled = cfg.enabled && ((flags & kFlagPacingEnabled) != 0);
         cfg.upscaling.enabled = cfg.enabled && ((flags & kFlagUpscalingEnabled) != 0);
 
         cfg.mask.enabled = cfg.enabled && ((flags & kFlagMaskEnabled) != 0);

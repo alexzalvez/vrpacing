@@ -1191,6 +1191,7 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
     static int64_t s_lastWaitExitQpc = 0;
     static uint32_t s_warmupFrames = 0;
     static uint32_t s_sswHalfRateHits = 0;
+    static uint32_t s_sswFullRateHits = 0;
     static double s_panelHz = 90.0;
     static bool s_sswHalfRateActive = false;
 
@@ -1204,6 +1205,7 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
     if (manualSubRate && s_sswHalfRateActive) {
         s_sswHalfRateActive = false;
         s_sswHalfRateHits = 0;
+        s_sswFullRateHits = 0;
     }
 
     const bool panelAlreadyHalf = (s_panelHz <= 60.5);
@@ -1220,6 +1222,88 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
         targetFps = ComputeTargetFps(lim);
         g_limiter.SetTargetFps(targetFps);
         g_limiter.WaitBeforeRuntime();
+    } else if (!g_cfg.pacing.enabled) {
+        g_limiter.ResetPhase();
+    }
+
+    LARGE_INTEGER beforeWaitQpc{};
+    QueryPerformanceCounter(&beforeWaitQpc);
+
+    XrResult res = g_nextWaitFrame(session, info, state);
+
+    LARGE_INTEGER afterWaitQpc{};
+    QueryPerformanceCounter(&afterWaitQpc);
+
+    if (g_cfg.pacing.enabled) {
+        g_limiter.RecordRuntimeWait(beforeWaitQpc.QuadPart, afterWaitQpc.QuadPart);
+    }
+
+    if (XR_SUCCEEDED(res) && state) {
+        if (state->predictedDisplayTime > 0) {
+            g_lastPredictedDisplayTime.store(state->predictedDisplayTime, std::memory_order_relaxed);
+        }
+        if (state->predictedDisplayPeriod > 0) {
+            const double rawDisplayHz = 1e9 / static_cast<double>(state->predictedDisplayPeriod);
+            if (rawDisplayHz > 20.0 && rawDisplayHz < 200.0) {
+                const double snappedPanel = HzTracker::SnapToCommonHz(rawDisplayHz).value_or(std::round(rawDisplayHz));
+                if (std::abs(snappedPanel - s_panelHz) > 0.5) {
+                    s_panelHz = snappedPanel;
+                    s_sswHalfRateHits = 0;
+                    s_sswFullRateHits = 0;
+                    s_sswHalfRateActive = false;
+                }
+            }
+        }
+    }
+
+    if (s_qpcFreq > 0) {
+        if (s_lastWaitExitQpc > 0) {
+            const double dt = static_cast<double>(afterWaitQpc.QuadPart - s_lastWaitExitQpc) / static_cast<double>(s_qpcFreq);
+            if (dt > 0.250) {
+                s_sswHalfRateHits = 0;
+                s_sswFullRateHits = 0;
+            } else if (dt > 0.004 && dt < 0.050) {
+                if (s_warmupFrames < 30) {
+                    s_warmupFrames++;
+                }
+
+                const double measuredHz = 1.0 / dt;
+                const double halfPanel = s_panelHz * 0.5;
+                if (!manualSubRate && !panelAlreadyHalf && !s_sswHalfRateActive) {
+                    if (std::abs(measuredHz - halfPanel) <= (halfPanel * 0.035)) {
+                        s_sswHalfRateHits++;
+                        if (s_sswHalfRateHits >= 40) {
+                            s_sswHalfRateActive = true;
+                            s_sswHalfRateHits = 0;
+                            s_sswFullRateHits = 0;
+                            LogMessage(LogLevel::Info, "OpenXR Pacing: SSW half-rate lock detected (" +
+                                       std::to_string(static_cast<int>(std::lround(halfPanel))) + " Hz / " +
+                                       std::to_string(static_cast<int>(std::lround(s_panelHz))) + " Hz panel).");
+                        }
+                    } else if (measuredHz > (halfPanel * 1.10)) {
+                        s_sswHalfRateHits = 0;
+                    } else if (s_sswHalfRateHits > 0) {
+                        s_sswHalfRateHits--;
+                    }
+                } else if (!manualSubRate && !panelAlreadyHalf && s_sswHalfRateActive) {
+                    if (measuredHz >= (s_panelHz * 0.85)) {
+                        s_sswFullRateHits++;
+                        if (s_sswFullRateHits >= 40) {
+                            s_sswHalfRateActive = false;
+                            s_sswFullRateHits = 0;
+                            s_sswHalfRateHits = 0;
+                            LogMessage(LogLevel::Info, "OpenXR Pacing: SSW half-rate disengaged; returning to native panel rate (" +
+                                       std::to_string(static_cast<int>(std::lround(s_panelHz))) + " Hz).");
+                        }
+                    } else if (measuredHz <= (halfPanel * 1.10)) {
+                        s_sswFullRateHits = 0;
+                    } else if (s_sswFullRateHits > 0) {
+                        s_sswFullRateHits--;
+                    }
+                }
+            }
+        }
+        s_lastWaitExitQpc = afterWaitQpc.QuadPart;
     }
 
     const wchar_t* apiLabel = g_d3d11Device ? L"OpenXR (D3D11)" : (g_d3d12Use11On12 ? L"OpenXR (D3D12)" : L"OpenXR (VDXR Bridge)");
@@ -1241,68 +1325,13 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
     } else {
         maskStatus = g_maskWasActiveInSession.load(std::memory_order_relaxed) ? 1 : 0;
     }
-    const double reportedRawHz = panelAlreadyHalf ? (s_panelHz * 2.0) : s_panelHz;
-    const uint32_t reportedSsw = (s_sswHalfRateActive || panelAlreadyHalf || manualSubRate) ? 1u : 0u;
+    const double reportedRawHz = (s_panelHz <= 60.5) ? (s_panelHz * 2.0) : s_panelHz;
+    const uint32_t reportedSsw = (s_sswHalfRateActive || (s_panelHz <= 60.5) || manualSubRate) ? 1u : 0u;
     g_shm.UpdateSessionTelemetry(apiLabel, hz, targetFps,
                                  reportedRawHz, reportedSsw,
                                  vrsStatus, maskStatus,
                                  g_lastInW, g_lastInH, g_lastOutW, g_lastOutH,
                                  g_lastFormat, g_upscaleStatus, g_lastHResult);
-
-    XrResult res = g_nextWaitFrame(session, info, state);
-
-    LARGE_INTEGER afterWaitQpc{};
-    QueryPerformanceCounter(&afterWaitQpc);
-
-    if (XR_SUCCEEDED(res) && state) {
-        if (state->predictedDisplayTime > 0) {
-            g_lastPredictedDisplayTime.store(state->predictedDisplayTime, std::memory_order_relaxed);
-        }
-        if (state->predictedDisplayPeriod > 0) {
-            const double rawDisplayHz = 1e9 / static_cast<double>(state->predictedDisplayPeriod);
-            if (rawDisplayHz > 20.0 && rawDisplayHz < 200.0) {
-                const double snappedPanel = HzTracker::SnapToCommonHz(rawDisplayHz).value_or(std::round(rawDisplayHz));
-                if (std::abs(snappedPanel - s_panelHz) > 0.5) {
-                    s_panelHz = snappedPanel;
-                    s_sswHalfRateHits = 0;
-                    s_sswHalfRateActive = false;
-                }
-            }
-        }
-    }
-
-    if (s_qpcFreq > 0) {
-        if (s_lastWaitExitQpc > 0) {
-            const double dt = static_cast<double>(afterWaitQpc.QuadPart - s_lastWaitExitQpc) / static_cast<double>(s_qpcFreq);
-            if (dt > 0.250) {
-                s_sswHalfRateHits = 0;
-            } else if (dt > 0.004 && dt < 0.050) {
-                if (s_warmupFrames < 30) {
-                    s_warmupFrames++;
-                }
-
-                if (!manualSubRate && !panelAlreadyHalf && !s_sswHalfRateActive) {
-                    const double measuredHz = 1.0 / dt;
-                    const double halfPanel = s_panelHz * 0.5;
-                    if (std::abs(measuredHz - halfPanel) <= (halfPanel * 0.035)) {
-                        s_sswHalfRateHits++;
-                        if (s_sswHalfRateHits >= 40) {
-                            s_sswHalfRateActive = true;
-                            s_sswHalfRateHits = 0;
-                            LogMessage(LogLevel::Info, "OpenXR Pacing: SSW half-rate lock detected (" +
-                                       std::to_string(static_cast<int>(std::lround(halfPanel))) + " Hz / " +
-                                       std::to_string(static_cast<int>(std::lround(s_panelHz))) + " Hz panel).");
-                        }
-                    } else if (measuredHz > (halfPanel * 1.10)) {
-                        s_sswHalfRateHits = 0;
-                    } else if (s_sswHalfRateHits > 0) {
-                        s_sswHalfRateHits--;
-                    }
-                }
-            }
-        }
-        s_lastWaitExitQpc = afterWaitQpc.QuadPart;
-    }
     return res;
 }
 

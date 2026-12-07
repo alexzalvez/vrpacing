@@ -624,27 +624,42 @@ ovrResult __cdecl Hooked_ovrWaitToBeginFrame(ovrSession session, long long frame
         }
     }
 
-    const double hz = (g_cfg.pacing.hzOverride > 0.0) ? g_cfg.pacing.hzOverride : g_hzTracker.GetEffectiveHz().value_or(90.0);
+    double hz = 0.0;
     double targetFps = 0.0;
+    auto preparePacing = [&]() {
+        hz = (g_cfg.pacing.hzOverride > 0.0) ? g_cfg.pacing.hzOverride : g_hzTracker.GetEffectiveHz().value_or(90.0);
+        if (g_cfg.pacing.enabled) {
+            LimitInputs lim{};
+            lim.hz = hz;
+            lim.offsetFps = g_cfg.pacing.offsetFps;
+            lim.frameGenDivisor = g_cfg.pacing.frameGenDivisor;
+            lim.afrMultiplier = g_cfg.pacing.afrMultiplier;
+            targetFps = ComputeTargetFps(lim);
+            g_limiter.SetTargetFps(targetFps);
+            g_limiter.WaitBeforeRuntime();
+        } else {
+            g_limiter.ResetPhase();
+        }
+    };
+    auto finishTelemetry = [&](int64_t waitStartQpc) {
+        LARGE_INTEGER afterWaitQpc{};
+        QueryPerformanceCounter(&afterWaitQpc);
+        if (g_cfg.pacing.enabled) {
+            g_limiter.RecordRuntimeWait(waitStartQpc, afterWaitQpc.QuadPart);
+        }
+        const int32_t vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
+        g_shm.UpdateSessionTelemetry(L"LibOVR", hz, targetFps,
+                                     hz, 0u, vrsStatus, 0,
+                                     g_lastInW, g_lastInH, g_lastOutW, g_lastOutH,
+                                     g_lastFormat, g_upscaleStatus, g_lastHResult);
+    };
 
-    if (g_cfg.pacing.enabled) {
-        LimitInputs lim{};
-        lim.hz = hz;
-        lim.offsetFps = g_cfg.pacing.offsetFps;
-        lim.frameGenDivisor = g_cfg.pacing.frameGenDivisor;
-        lim.afrMultiplier = g_cfg.pacing.afrMultiplier;
-        targetFps = ComputeTargetFps(lim);
-        g_limiter.SetTargetFps(targetFps);
-        g_limiter.WaitBeforeRuntime();
-    }
-
-    const int32_t vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
-    g_shm.UpdateSessionTelemetry(L"LibOVR", hz, targetFps,
-                                 hz, 0u, vrsStatus, 0,
-                                 g_lastInW, g_lastInH, g_lastOutW, g_lastOutH,
-                                 g_lastFormat, g_upscaleStatus, g_lastHResult);
-
-    return g_origWaitToBeginFrame(session, frameIndex);
+    preparePacing();
+    LARGE_INTEGER beforeWaitQpc{};
+    QueryPerformanceCounter(&beforeWaitQpc);
+    ovrResult res = g_origWaitToBeginFrame(session, frameIndex);
+    finishTelemetry(beforeWaitQpc.QuadPart);
+    return res;
 }
 
 ovrSizei __cdecl Hooked_ovrGetFovTextureSize(ovrSession session, ovrEyeType eye, ovrFovPort fov, float pixelsPerDisplayPixel) {
@@ -686,29 +701,43 @@ ovrResult SubmitFrameInternal(ovrSubmitFrameFn origFn,
         }
     }
 
+    auto runFallbackWaitAndTelemetry = [&](auto callOrig) -> ovrResult {
+        const double hz = (g_cfg.pacing.hzOverride > 0.0) ? g_cfg.pacing.hzOverride : g_hzTracker.GetEffectiveHz().value_or(90.0);
+        double targetFps = 0.0;
+        if (g_cfg.pacing.enabled) {
+            LimitInputs lim{};
+            lim.hz = hz;
+            lim.offsetFps = g_cfg.pacing.offsetFps;
+            lim.frameGenDivisor = g_cfg.pacing.frameGenDivisor;
+            lim.afrMultiplier = g_cfg.pacing.afrMultiplier;
+            targetFps = ComputeTargetFps(lim);
+            g_limiter.SetTargetFps(targetFps);
+            g_limiter.WaitBeforeRuntime();
+        } else {
+            g_limiter.ResetPhase();
+        }
+        LARGE_INTEGER beforeWaitQpc{};
+        QueryPerformanceCounter(&beforeWaitQpc);
+        ovrResult res = callOrig();
+        LARGE_INTEGER afterWaitQpc{};
+        QueryPerformanceCounter(&afterWaitQpc);
+        if (g_cfg.pacing.enabled) {
+            g_limiter.RecordRuntimeWait(beforeWaitQpc.QuadPart, afterWaitQpc.QuadPart);
+        }
+        const int32_t vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
+        g_shm.UpdateSessionTelemetry(L"LibOVR (VDXR)", hz, targetFps,
+                                     hz, 0u, vrsStatus, 0,
+                                     g_lastInW, g_lastInH, g_lastOutW, g_lastOutH,
+                                     g_lastFormat, g_upscaleStatus, g_lastHResult);
+        return res;
+    };
+
     const bool doUpscale = g_cfg.upscaling.enabled && (g_cfg.upscaling.scale > 1.0f);
     const bool doVrs = g_cfg.ffr.enabled && !IsOpenXrLayerSessionActive();
     if (!layerPtrList || layerCount == 0 || (!doUpscale && !doVrs)) {
-        if (!IsOpenXrLayerSessionActive() && !g_waitToBeginCalled.load(std::memory_order_relaxed)) {
-            const double hz = (g_cfg.pacing.hzOverride > 0.0) ? g_cfg.pacing.hzOverride : g_hzTracker.GetEffectiveHz().value_or(90.0);
-            double targetFps = 0.0;
-            if (g_cfg.pacing.enabled) {
-                LimitInputs lim{};
-                lim.hz = hz;
-                lim.offsetFps = g_cfg.pacing.offsetFps;
-                lim.frameGenDivisor = g_cfg.pacing.frameGenDivisor;
-                lim.afrMultiplier = g_cfg.pacing.afrMultiplier;
-                targetFps = ComputeTargetFps(lim);
-                g_limiter.SetTargetFps(targetFps);
-                g_limiter.WaitBeforeRuntime();
-            }
-            const int32_t vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
-            g_shm.UpdateSessionTelemetry(L"LibOVR (VDXR)", hz, targetFps,
-                                         hz, 0u, vrsStatus, 0,
-                                         g_lastInW, g_lastInH, g_lastOutW, g_lastOutH,
-                                         g_lastFormat, g_upscaleStatus, g_lastHResult);
-        }
-        ovrResult res = origFn(session, frameIndex, viewScaleDesc, layerPtrList, layerCount);
+        ovrResult res = (!IsOpenXrLayerSessionActive() && !g_waitToBeginCalled.load(std::memory_order_relaxed))
+            ? runFallbackWaitAndTelemetry([&]() { return origFn(session, frameIndex, viewScaleDesc, layerPtrList, layerCount); })
+            : origFn(session, frameIndex, viewScaleDesc, layerPtrList, layerCount);
         inOculusSubmit = false;
         return res;
     }
@@ -805,27 +834,9 @@ ovrResult SubmitFrameInternal(ovrSubmitFrameFn origFn,
 
     g_shm.UpdateResolutionAndStatus(g_lastInW, g_lastInH, g_lastOutW, g_lastOutH, g_lastFormat, g_upscaleStatus, g_lastHResult);
 
-    if (!IsOpenXrLayerSessionActive() && !g_waitToBeginCalled.load(std::memory_order_relaxed)) {
-        const double hz = (g_cfg.pacing.hzOverride > 0.0) ? g_cfg.pacing.hzOverride : g_hzTracker.GetEffectiveHz().value_or(90.0);
-        double targetFps = 0.0;
-        if (g_cfg.pacing.enabled) {
-            LimitInputs lim{};
-            lim.hz = hz;
-            lim.offsetFps = g_cfg.pacing.offsetFps;
-            lim.frameGenDivisor = g_cfg.pacing.frameGenDivisor;
-            lim.afrMultiplier = g_cfg.pacing.afrMultiplier;
-            targetFps = ComputeTargetFps(lim);
-            g_limiter.SetTargetFps(targetFps);
-            g_limiter.WaitBeforeRuntime();
-        }
-        const int32_t vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
-        g_shm.UpdateSessionTelemetry(L"LibOVR (VDXR)", hz, targetFps,
-                                     hz, 0u, vrsStatus, 0,
-                                     g_lastInW, g_lastInH, g_lastOutW, g_lastOutH,
-                                     g_lastFormat, g_upscaleStatus, g_lastHResult);
-    }
-
-    ovrResult res = origFn(session, frameIndex, viewScaleDesc, modifiedLayers.data(), layerCount);
+    ovrResult res = (!IsOpenXrLayerSessionActive() && !g_waitToBeginCalled.load(std::memory_order_relaxed))
+        ? runFallbackWaitAndTelemetry([&]() { return origFn(session, frameIndex, viewScaleDesc, modifiedLayers.data(), layerCount); })
+        : origFn(session, frameIndex, viewScaleDesc, modifiedLayers.data(), layerCount);
     inOculusSubmit = false;
     return res;
 }

@@ -104,7 +104,7 @@ public:
             }
         }
 
-        if (shm.appliedCap > 0.0 && std::abs(shm.appliedCap - lastAppliedCap_) > 0.5) {
+        if (std::abs(shm.appliedCap - lastAppliedCap_) > 0.5) {
             lastAppliedCap_ = shm.appliedCap;
             lastDivisor_ = shm.frameGenDivisor;
             shortWindowMs_.clear();
@@ -159,7 +159,10 @@ public:
                 sessionHist_[bin]++;
                 sessionTotalMs_ += static_cast<double>(dtMs);
                 sessionFrameCount_++;
-                const double budgetMs = (shm.appliedCap > 0.0) ? ((1000.0 / shm.appliedCap) + 0.5) : 0.0;
+                const double targetCapForBudget = (shm.appliedCap > 0.0)
+                    ? shm.appliedCap
+                    : ((shm.effectiveHz > 10.0) ? shm.effectiveHz : 0.0);
+                const double budgetMs = (targetCapForBudget > 0.0) ? ((1000.0 / targetCapForBudget) + 0.5) : 0.0;
                 if (budgetMs > 0.0 && static_cast<double>(dtMs) <= budgetMs) {
                     sessionOnBudgetCount_++;
                 }

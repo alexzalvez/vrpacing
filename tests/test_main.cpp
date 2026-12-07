@@ -77,6 +77,21 @@ void TestLimiterMath() {
     Check(slightLate == 2000, "limiter: sub-period lateness preserves cadence grid");
     const int64_t nextGrid = vrpacing::AdvanceDeadlineNoDrift(slightLate, 2800, 1000);
     Check(nextGrid == 3000, "limiter: next frame stays aligned to cadence grid");
+
+    // Conditional compositor edge-locking tests (1 tick = 1 us, period = 22222 us, lead = 750 us)
+    const int64_t periodUs = 22222;
+    const int64_t leadUs = 750;
+    const int64_t firstFree = vrpacing::ComputeNextLimiterDeadline(0, 100000, periodUs, false, 0, leadUs);
+    Check(firstFree == 122222, "limiter: initial free-run schedules exactly one period ahead");
+
+    const int64_t anchored = vrpacing::ComputeNextLimiterDeadline(100000, 108000, periodUs, true, 100000, leadUs);
+    Check(anchored == (100000 + periodUs - leadUs), "limiter: edge-lock anchors to runtime wait exit minus lead");
+
+    const int64_t freeAfterEdge = vrpacing::ComputeNextLimiterDeadline(anchored, anchored + 5000, periodUs, false, 100000, leadUs);
+    Check(freeAfterEdge == (anchored + periodUs), "limiter: non-blocking frame preserves grid without subtracting lead");
+
+    const int64_t lateEdge = vrpacing::ComputeNextLimiterDeadline(100000, 130000, periodUs, true, 100000, leadUs);
+    Check(lateEdge == 130000, "limiter: late frame releases immediately without artificial sleep");
 }
 
 void TestHzTracker() {

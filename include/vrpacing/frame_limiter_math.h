@@ -14,5 +14,11 @@ struct LimitInputs {
 double ComputeTargetFps(const LimitInputs& in);
 int64_t ComputeFramePeriodTicks(double targetFps, int64_t qpcFrequency);
 int64_t AdvanceDeadlineNoDrift(int64_t prevDeadlineTicks, int64_t nowTicks, int64_t periodTicks);
+int64_t ComputeNextLimiterDeadline(int64_t prevDeadlineTicks,
+                                   int64_t nowTicks,
+                                   int64_t periodTicks,
+                                   bool compositorEdgeLocked,
+                                   int64_t lastRuntimeExitTicks,
+                                   int64_t leadMarginTicks);
 
 } // namespace vrpacing

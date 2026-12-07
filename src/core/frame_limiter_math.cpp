@@ -39,4 +39,27 @@ int64_t AdvanceDeadlineNoDrift(int64_t prevDeadlineTicks, int64_t nowTicks, int6
     return next;
 }
 
+int64_t ComputeNextLimiterDeadline(int64_t prevDeadlineTicks,
+                                   int64_t nowTicks,
+                                   int64_t periodTicks,
+                                   bool compositorEdgeLocked,
+                                   int64_t lastRuntimeExitTicks,
+                                   int64_t leadMarginTicks) {
+    if (periodTicks <= 0) {
+        return nowTicks;
+    }
+
+    if (compositorEdgeLocked && lastRuntimeExitTicks > 0) {
+        const int64_t clampedLead = std::clamp<int64_t>(leadMarginTicks, 0, periodTicks / 8);
+        const int64_t anchored = lastRuntimeExitTicks + periodTicks - clampedLead;
+        return (anchored > nowTicks) ? anchored : nowTicks;
+    }
+
+    if (prevDeadlineTicks <= 0) {
+        return nowTicks + periodTicks;
+    }
+
+    return AdvanceDeadlineNoDrift(prevDeadlineTicks, nowTicks, periodTicks);
+}
+
 } // namespace vrpacing

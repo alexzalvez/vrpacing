@@ -917,7 +917,24 @@ vr::EVRCompositorError __fastcall HookedWaitGetPoses(void* self,
         g_limiter.SetTargetFps(targetFps);
         if (hasSubmitted3D) {
             g_limiter.WaitBeforeRuntime();
+        } else {
+            g_limiter.ResetPhase();
         }
+    } else if (!g_cfg.pacing.enabled) {
+        g_limiter.ResetPhase();
+    }
+
+    LARGE_INTEGER beforeWaitQpc{};
+    QueryPerformanceCounter(&beforeWaitQpc);
+
+    vr::EVRCompositorError res = CALL_ORIG_WAIT(origFn, self, pRenderPoseArray, unRenderPoseArrayCount, pGamePoseArray, unGamePoseArrayCount);
+#undef CALL_ORIG_WAIT
+
+    LARGE_INTEGER afterWaitQpc{};
+    QueryPerformanceCounter(&afterWaitQpc);
+
+    if (hasSubmitted3D && g_cfg.pacing.enabled) {
+        g_limiter.RecordRuntimeWait(beforeWaitQpc.QuadPart, afterWaitQpc.QuadPart);
     }
 
     const int32_t vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
@@ -929,12 +946,6 @@ vr::EVRCompositorError __fastcall HookedWaitGetPoses(void* self,
                                  vrsStatus, maskStatus,
                                  g_lastInW, g_lastInH, g_lastOutW, g_lastOutH,
                                  g_lastFormat, g_upscaleStatus, g_lastHResult);
-
-    vr::EVRCompositorError res = CALL_ORIG_WAIT(origFn, self, pRenderPoseArray, unRenderPoseArrayCount, pGamePoseArray, unGamePoseArrayCount);
-#undef CALL_ORIG_WAIT
-
-    LARGE_INTEGER afterWaitQpc{};
-    QueryPerformanceCounter(&afterWaitQpc);
 
     if (hasSubmitted3D && s_qpcFreq > 0) {
         if (s_lastWaitExitQpc > 0) {
