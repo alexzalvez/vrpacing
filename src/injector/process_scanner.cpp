@@ -60,6 +60,7 @@ struct PendingInjection {
 
 std::unordered_set<DWORD> s_systemIgnoredPids;
 std::unordered_map<DWORD, int> s_openFailCounts;
+std::unordered_map<DWORD, int> s_injectFailCounts;
 std::unordered_map<DWORD, TrackedProcessInstance> s_hookedInstances;
 std::unordered_map<DWORD, TrackedProcessInstance> s_blockedInstances;
 std::unordered_map<DWORD, PendingInjection> s_pendingInjections;
@@ -142,6 +143,33 @@ void BlockProcessInstanceFromRetry(PendingInjection& entry, bool preserveRemoteM
     LogMessage(LogLevel::Warn, "ProcessScanner: Blocked further injection retries for " +
                blocked.exeName + " [PID " + std::to_string(blocked.pid) +
                "] until process exit. Reason: " + reason);
+}
+
+void HandleInjectionFailure(DWORD pid,
+                            uint64_t creationTime,
+                            const std::string& exeName,
+                            HANDLE& hProc,
+                            void*& remoteMem,
+                            bool immediateBlock,
+                            const std::string& reason) {
+    if (remoteMem && hProc) {
+        VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
+        remoteMem = nullptr;
+    }
+    const int failCount = ++s_injectFailCounts[pid];
+    if (immediateBlock || failCount >= 3) {
+        s_injectFailCounts.erase(pid);
+        PendingInjection blockedEntry{};
+        blockedEntry.pid = pid;
+        blockedEntry.creationTime = creationTime;
+        blockedEntry.exeName = exeName;
+        blockedEntry.hProcess = hProc;
+        hProc = nullptr;
+        BlockProcessInstanceFromRetry(blockedEntry, false, reason);
+    } else if (hProc) {
+        CloseHandle(hProc);
+        hProc = nullptr;
+    }
 }
 
 void PromoteToHookedInstance(PendingInjection& entry) {
@@ -492,7 +520,9 @@ bool StartOrCompleteInjectionByPid(DWORD pid, const wchar_t* exeNameW, const std
             const DWORD err = GetLastError();
             LogMessage(LogLevel::Error, "ProcessScanner: Failed to launch VRPacingInjector32.exe for " +
                        exeName + " [PID " + std::to_string(pid) + "] (GLE=" + std::to_string(err) + ").");
-            CloseHandle(hProc);
+            HandleInjectionFailure(pid, creationTime, exeName, hProc, remoteMem,
+                                   err == ERROR_ACCESS_DENIED,
+                                   "Failed to launch VRPacingInjector32.exe (GLE=" + std::to_string(err) + ")");
             return false;
         }
         CloseHandle(pi.hThread);
@@ -501,13 +531,18 @@ bool StartOrCompleteInjectionByPid(DWORD pid, const wchar_t* exeNameW, const std
         const size_t pathBytes = (targetDllPath.size() + 1) * sizeof(wchar_t);
         remoteMem = VirtualAllocEx(hProc, nullptr, pathBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!remoteMem) {
-            CloseHandle(hProc);
+            const DWORD err = GetLastError();
+            HandleInjectionFailure(pid, creationTime, exeName, hProc, remoteMem,
+                                   err == ERROR_ACCESS_DENIED,
+                                   "VirtualAllocEx failed (GLE=" + std::to_string(err) + ")");
             return false;
         }
 
         if (!WriteProcessMemory(hProc, remoteMem, targetDllPath.c_str(), pathBytes, nullptr)) {
-            VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
-            CloseHandle(hProc);
+            const DWORD err = GetLastError();
+            HandleInjectionFailure(pid, creationTime, exeName, hProc, remoteMem,
+                                   err == ERROR_ACCESS_DENIED,
+                                   "WriteProcessMemory failed (GLE=" + std::to_string(err) + ")");
             return false;
         }
 
@@ -519,11 +554,14 @@ bool StartOrCompleteInjectionByPid(DWORD pid, const wchar_t* exeNameW, const std
             const DWORD err = GetLastError();
             LogMessage(LogLevel::Error, "ProcessScanner: CreateRemoteThread failed for " +
                        exeName + " [PID " + std::to_string(pid) + "] (GLE=" + std::to_string(err) + ").");
-            VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
-            CloseHandle(hProc);
+            HandleInjectionFailure(pid, creationTime, exeName, hProc, remoteMem,
+                                   err == ERROR_ACCESS_DENIED,
+                                   "CreateRemoteThread failed (GLE=" + std::to_string(err) + ")");
             return false;
         }
     }
+
+    s_injectFailCounts.erase(pid);
 
     PendingInjection entry{};
     entry.pid = pid;
@@ -627,6 +665,7 @@ void ProcessScanner::PollAndInject(const std::wstring& dllPath) {
     if (s_systemIgnoredPids.size() > 4096) {
         s_systemIgnoredPids.clear();
         s_openFailCounts.clear();
+        s_injectFailCounts.clear();
     }
 
     const uint64_t now100ns = GetCurrentSystemTime100ns();

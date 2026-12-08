@@ -25,7 +25,8 @@ public:
                       bool enabled,
                       uint32_t eyeWidth,
                       uint32_t eyeHeight,
-                      int debugMode);
+                      int debugMode,
+                      bool debugLogging = false);
     void RegisterSwapchainTexture(ID3D12Resource* tex);
     void ClearSwapchainTextures();
     void RecordVisibilityMaskCall();
@@ -162,6 +163,7 @@ private:
     std::atomic<bool> enabled_{ false };
     std::atomic<bool> vrs12Ready_{ false };
     std::atomic<bool> shutdownLogged_{ false };
+    std::atomic<bool> debugLogging_{ false };
     std::atomic<int> debugMode_{ 1 };
     std::atomic<uint32_t> targetEyeW_{ 0 };
     std::atomic<uint32_t> targetEyeH_{ 0 };

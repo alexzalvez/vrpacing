@@ -787,7 +787,9 @@ void VrsFoveatedD3D12::UpdateTarget(ID3D12Device* dev,
                                     bool enabled,
                                     uint32_t eyeWidth,
                                     uint32_t eyeHeight,
-                                    int debugMode) {
+                                    int debugMode,
+                                    bool debugLogging) {
+    debugLogging_.store(debugLogging, std::memory_order_relaxed);
     if (IsCurrentProcessVrsAutoExcludedD3D12()) {
         enabled = false;
     }
@@ -1116,10 +1118,11 @@ void VrsFoveatedD3D12::OnPostOMSetRenderTargets(
         return;
     }
 
+    const bool debugLog = debugLogging_.load(std::memory_order_relaxed);
     const D3D12_CPU_DESCRIPTOR_HANDLE rt0Handle = pRenderTargetDescriptors[0];
 
     DescriptorPod rtPod{};
-    bool needDistinctLog = (distinctRtLogCount_.load(std::memory_order_relaxed) < kMaxDistinctRtLogs);
+    bool needDistinctLog = debugLog && (distinctRtLogCount_.load(std::memory_order_relaxed) < kMaxDistinctRtLogs);
     std::string mrtFormatsStr;
 
     {
@@ -1198,7 +1201,7 @@ void VrsFoveatedD3D12::OnPostOMSetRenderTargets(
         }
     }
 
-    if (needDistinctLog || fOut.accepted) {
+    if (debugLog && (needDistinctLog || fOut.accepted)) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (loggedDistinctRtHandles_.size() < kMaxDistinctRtLogs) {
             if (loggedDistinctRtHandles_.insert(rt0Handle.ptr).second) {
@@ -1257,6 +1260,10 @@ void VrsFoveatedD3D12::EndFrame() {
                     LogMessage(LogLevel::Error, std::string("VRS12: DEVICE_REMOVED hr=") + hrBuf);
                 }
             }
+        }
+
+        if (!debugLogging_.load(std::memory_order_relaxed)) {
+            return;
         }
 
         const uint64_t omsrt = omsrtCount_.load(std::memory_order_relaxed);
