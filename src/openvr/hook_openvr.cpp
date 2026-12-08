@@ -14,7 +14,6 @@
 #include <openvr.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -23,7 +22,6 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 #include "minhook/include/MinHook.h"
@@ -99,17 +97,6 @@ std::mutex g_gfxMutex;
 HookSlotRegistry g_waitGetPosesReg{};
 HookSlotRegistry g_submitReg{};
 HookSlotRegistry g_hamReg{};
-
-constexpr size_t kMaxIndexedSlotHooks = 32;
-
-struct IndexedDetourPool {
-    void* const* detours = nullptr;
-    std::array<std::atomic<void*>, kMaxIndexedSlotHooks> trampolines{};
-    size_t usedCount = 0;
-};
-
-IndexedDetourPool g_waitGetPosesPool{};
-IndexedDetourPool g_submitPool{};
 
 void* g_fnTableHamTrampoline = nullptr;
 void* g_fnTableProjRawFn = nullptr;
@@ -382,9 +369,8 @@ bool RegisterAndEnableSlotHookLocked(HookSlotRegistry& reg,
                                      uint32_t slotIdx,
                                      void* detourFn,
                                      bool hamHasType = true,
-                                     int32_t projRawSlot = -1,
-                                     IndexedDetourPool* pool = nullptr) {
-    if (!iface || (!detourFn && (!pool || !pool->detours))) return false;
+                                     int32_t projRawSlot = -1) {
+    if (!iface || !detourFn) return false;
 
     void** vtbl = *reinterpret_cast<void***>(iface);
     if (!vtbl || !vtbl[slotIdx]) return false;
@@ -413,20 +399,8 @@ bool RegisterAndEnableSlotHookLocked(HookSlotRegistry& reg,
         return true;
     }
 
-    size_t assignedPoolIdx = kMaxIndexedSlotHooks;
-    void* hookDetourFn = detourFn;
-    if (pool && pool->detours) {
-        if (pool->usedCount >= kMaxIndexedSlotHooks) {
-            LogMessage(LogLevel::Error, "OpenVR Hook: Indexed detour pool exhausted for " +
-                       std::string(ifaceName) + "::" + methodName + ". Leaving unhooked.");
-            return false;
-        }
-        assignedPoolIdx = pool->usedCount;
-        hookDetourFn = pool->detours[assignedPoolIdx];
-    }
-
     void* trampoline = nullptr;
-    const MH_STATUS stCreate = MH_CreateHook(targetFn, hookDetourFn, &trampoline);
+    const MH_STATUS stCreate = MH_CreateHook(targetFn, detourFn, &trampoline);
     if (stCreate != MH_OK || !trampoline) {
         LogMessage(LogLevel::Error, "OpenVR Hook: MH_CreateHook failed for " + std::string(ifaceName) + "::" + methodName +
                    " [iface=" + PtrToHex(iface) + ", vtbl[" + std::to_string(slotIdx) + "]=" + PtrToHex(targetFn) +
@@ -439,10 +413,6 @@ bool RegisterAndEnableSlotHookLocked(HookSlotRegistry& reg,
         reg.targetToTrampoline[targetFn] = trampoline;
         reg.instanceToTarget[iface] = targetFn;
         reg.vtableToRecord[vtbl] = VtableSlotRecord{ slotIdx, projRawSlot, targetFn, trampoline, hamHasType, std::string(ifaceName) };
-        if (pool && assignedPoolIdx < kMaxIndexedSlotHooks) {
-            pool->trampolines[assignedPoolIdx].store(trampoline, std::memory_order_release);
-            pool->usedCount = assignedPoolIdx + 1;
-        }
     }
 
     const MH_STATUS stEnable = MH_EnableHook(targetFn);
@@ -452,12 +422,6 @@ bool RegisterAndEnableSlotHookLocked(HookSlotRegistry& reg,
             reg.targetToTrampoline.erase(targetFn);
             reg.instanceToTarget.erase(iface);
             reg.vtableToRecord.erase(vtbl);
-            if (pool && assignedPoolIdx < kMaxIndexedSlotHooks) {
-                pool->trampolines[assignedPoolIdx].store(nullptr, std::memory_order_release);
-                if (pool->usedCount == assignedPoolIdx + 1) {
-                    pool->usedCount = assignedPoolIdx;
-                }
-            }
         }
         MH_RemoveHook(targetFn);
         LogMessage(LogLevel::Error, "OpenVR Hook: MH_EnableHook failed for " + std::string(ifaceName) + "::" + methodName +
@@ -844,35 +808,27 @@ vr::HiddenAreaMesh_t __stdcall Hooked_FnTable_GetHiddenAreaMesh(vr::EVREye eye,
 #endif
 
 #ifdef _WIN64
+vr::EVRCompositorError HookedWaitGetPoses(void* self,
+                                         vr::TrackedDevicePose_t* pRenderPoseArray,
+                                         uint32_t unRenderPoseArrayCount,
+                                         vr::TrackedDevicePose_t* pGamePoseArray,
+                                         uint32_t unGamePoseArrayCount) {
 #define CALL_ORIG_WAIT(fn, s, rp, rc, gp, gc) fn(s, rp, rc, gp, gc)
 #else
+vr::EVRCompositorError __fastcall HookedWaitGetPoses(void* self,
+                                                    void* /*edx*/,
+                                                    vr::TrackedDevicePose_t* pRenderPoseArray,
+                                                    uint32_t unRenderPoseArrayCount,
+                                                    vr::TrackedDevicePose_t* pGamePoseArray,
+                                                    uint32_t unGamePoseArrayCount) {
 #define CALL_ORIG_WAIT(fn, s, rp, rc, gp, gc) fn(s, nullptr, rp, rc, gp, gc)
 #endif
-
-vr::EVRCompositorError HookedWaitGetPosesImpl(size_t hookIdx,
-                                              void* self,
-                                              vr::TrackedDevicePose_t* pRenderPoseArray,
-                                              uint32_t unRenderPoseArrayCount,
-                                              vr::TrackedDevicePose_t* pGamePoseArray,
-                                              uint32_t unGamePoseArrayCount) {
     WaitGetPosesFn origFn = ResolveSlotTrampoline<WaitGetPosesFn>(g_waitGetPosesReg, self);
     if (!origFn) {
-        WaitGetPosesFn indexedOrig = (hookIdx < kMaxIndexedSlotHooks)
-            ? reinterpret_cast<WaitGetPosesFn>(g_waitGetPosesPool.trampolines[hookIdx].load(std::memory_order_acquire))
-            : nullptr;
         static std::atomic<bool> s_loggedMiss{ false };
         if (!s_loggedMiss.exchange(true)) {
-            if (indexedOrig) {
-                LogMessage(LogLevel::Warn, "OpenVR Hook: Unregistered self=" + PtrToHex(self) +
-                           " in WaitGetPoses (hook #" + std::to_string(hookIdx) +
-                           "); forwarding passthrough via indexed trampoline.");
-            } else {
-                LogMessage(LogLevel::Error, "CRITICAL: Unresolved trampoline in HookedWaitGetPoses for self=" +
-                           PtrToHex(self) + ". Returning VRCompositorError_RequestFailed.");
-            }
-        }
-        if (indexedOrig) {
-            return CALL_ORIG_WAIT(indexedOrig, self, pRenderPoseArray, unRenderPoseArrayCount, pGamePoseArray, unGamePoseArrayCount);
+            LogMessage(LogLevel::Error, "CRITICAL: Unresolved trampoline in HookedWaitGetPoses for self=" +
+                       PtrToHex(self) + ". Returning VRCompositorError_RequestFailed.");
         }
         return vr::VRCompositorError_RequestFailed;
     }
@@ -1119,35 +1075,27 @@ bool TryResolveInputTextureD3D11(const vr::Texture_t* pTexture, ComPtr<ID3D11Tex
 }
 
 #ifdef _WIN64
+vr::EVRCompositorError HookedSubmit(void* self,
+                                    vr::EVREye eEye,
+                                    const vr::Texture_t* pTexture,
+                                    const vr::VRTextureBounds_t* pBounds,
+                                    vr::EVRSubmitFlags nSubmitFlags) {
 #define CALL_ORIG_SUBMIT(fn, s, e, t, b, f) fn(s, e, t, b, f)
 #else
+vr::EVRCompositorError __fastcall HookedSubmit(void* self,
+                                               void* /*edx*/,
+                                               vr::EVREye eEye,
+                                               const vr::Texture_t* pTexture,
+                                               const vr::VRTextureBounds_t* pBounds,
+                                               vr::EVRSubmitFlags nSubmitFlags) {
 #define CALL_ORIG_SUBMIT(fn, s, e, t, b, f) fn(s, nullptr, e, t, b, f)
 #endif
-
-vr::EVRCompositorError HookedSubmitImpl(size_t hookIdx,
-                                        void* self,
-                                        vr::EVREye eEye,
-                                        const vr::Texture_t* pTexture,
-                                        const vr::VRTextureBounds_t* pBounds,
-                                        vr::EVRSubmitFlags nSubmitFlags) {
     SubmitFn origFn = ResolveSlotTrampoline<SubmitFn>(g_submitReg, self);
     if (!origFn) {
-        SubmitFn indexedOrig = (hookIdx < kMaxIndexedSlotHooks)
-            ? reinterpret_cast<SubmitFn>(g_submitPool.trampolines[hookIdx].load(std::memory_order_acquire))
-            : nullptr;
         static std::atomic<bool> s_loggedMiss{ false };
         if (!s_loggedMiss.exchange(true)) {
-            if (indexedOrig) {
-                LogMessage(LogLevel::Warn, "OpenVR Hook: Unregistered self=" + PtrToHex(self) +
-                           " in Submit (hook #" + std::to_string(hookIdx) +
-                           "); forwarding passthrough via indexed trampoline.");
-            } else {
-                LogMessage(LogLevel::Error, "CRITICAL: Unresolved trampoline in HookedSubmit for self=" +
-                           PtrToHex(self) + ". Returning VRCompositorError_RequestFailed.");
-            }
-        }
-        if (indexedOrig) {
-            return CALL_ORIG_SUBMIT(indexedOrig, self, eEye, pTexture, pBounds, nSubmitFlags);
+            LogMessage(LogLevel::Error, "CRITICAL: Unresolved trampoline in HookedSubmit for self=" +
+                       PtrToHex(self) + ". Returning VRCompositorError_RequestFailed.");
         }
         return vr::VRCompositorError_RequestFailed;
     }
@@ -1568,63 +1516,9 @@ void LogUnsupportedOnce(const char* cleanName) {
     }
 }
 
-#ifdef _WIN64
-template <size_t Idx>
-vr::EVRCompositorError HookedWaitGetPosesSlot(void* self,
-                                              vr::TrackedDevicePose_t* pRenderPoseArray,
-                                              uint32_t unRenderPoseArrayCount,
-                                              vr::TrackedDevicePose_t* pGamePoseArray,
-                                              uint32_t unGamePoseArrayCount) {
-    return HookedWaitGetPosesImpl(Idx, self, pRenderPoseArray, unRenderPoseArrayCount, pGamePoseArray, unGamePoseArrayCount);
-}
-
-template <size_t Idx>
-vr::EVRCompositorError HookedSubmitSlot(void* self,
-                                        vr::EVREye eEye,
-                                        const vr::Texture_t* pTexture,
-                                        const vr::VRTextureBounds_t* pBounds,
-                                        vr::EVRSubmitFlags nSubmitFlags) {
-    return HookedSubmitImpl(Idx, self, eEye, pTexture, pBounds, nSubmitFlags);
-}
-#else
-template <size_t Idx>
-vr::EVRCompositorError __fastcall HookedWaitGetPosesSlot(void* self,
-                                                         void* /*edx*/,
-                                                         vr::TrackedDevicePose_t* pRenderPoseArray,
-                                                         uint32_t unRenderPoseArrayCount,
-                                                         vr::TrackedDevicePose_t* pGamePoseArray,
-                                                         uint32_t unGamePoseArrayCount) {
-    return HookedWaitGetPosesImpl(Idx, self, pRenderPoseArray, unRenderPoseArrayCount, pGamePoseArray, unGamePoseArrayCount);
-}
-
-template <size_t Idx>
-vr::EVRCompositorError __fastcall HookedSubmitSlot(void* self,
-                                                   void* /*edx*/,
-                                                   vr::EVREye eEye,
-                                                   const vr::Texture_t* pTexture,
-                                                   const vr::VRTextureBounds_t* pBounds,
-                                                   vr::EVRSubmitFlags nSubmitFlags) {
-    return HookedSubmitImpl(Idx, self, eEye, pTexture, pBounds, nSubmitFlags);
-}
-#endif
-
-template <size_t... Is>
-void* const* MakeWaitDetourTable(std::index_sequence<Is...>) {
-    static void* const kTable[] = { reinterpret_cast<void*>(&HookedWaitGetPosesSlot<Is>)... };
-    return kTable;
-}
-
-template <size_t... Is>
-void* const* MakeSubmitDetourTable(std::index_sequence<Is...>) {
-    static void* const kTable[] = { reinterpret_cast<void*>(&HookedSubmitSlot<Is>)... };
-    return kTable;
-}
-
-void HookCompositorInstance(const char* name, void* iface, bool fromAppCall = true) {
+void HookCompositorInstance(const char* name, void* iface) {
     if (!iface || !name) return;
-    if (fromAppCall) {
-        g_openVrApiUsed.store(true, std::memory_order_relaxed);
-    }
+    g_openVrApiUsed.store(true, std::memory_order_relaxed);
     const char* cleanName = StripFnTablePrefix(name);
     const OpenVrSlotEntry* entry = LookupOpenVrSlots(cleanName);
     if (!entry || entry->waitSlot < 0 || entry->submitSlot < 0) {
@@ -1635,19 +1529,12 @@ void HookCompositorInstance(const char* name, void* iface, bool fromAppCall = tr
     std::lock_guard<std::mutex> installLock(g_installMutex);
     MH_Initialize();
 
-    if (!g_waitGetPosesPool.detours) {
-        g_waitGetPosesPool.detours = MakeWaitDetourTable(std::make_index_sequence<kMaxIndexedSlotHooks>{});
-    }
-    if (!g_submitPool.detours) {
-        g_submitPool.detours = MakeSubmitDetourTable(std::make_index_sequence<kMaxIndexedSlotHooks>{});
-    }
-
     RegisterAndEnableSlotHookLocked(g_waitGetPosesReg, cleanName, "WaitGetPoses", iface,
                                     static_cast<uint32_t>(entry->waitSlot),
-                                    nullptr, true, -1, &g_waitGetPosesPool);
+                                    reinterpret_cast<void*>(&HookedWaitGetPoses));
     RegisterAndEnableSlotHookLocked(g_submitReg, cleanName, "Submit", iface,
                                     static_cast<uint32_t>(entry->submitSlot),
-                                    nullptr, true, -1, &g_submitPool);
+                                    reinterpret_cast<void*>(&HookedSubmit));
 }
 
 void HookSystemInstance(const char* name, void* iface) {
@@ -1776,96 +1663,59 @@ void* HookedVRGetGenericInterface(const char* name, int* error) {
     return iface;
 }
 
-void* SehGetGenericInterface(VRGetGenericInterfaceFn fn, const char* name, int* err) noexcept {
-    __try {
-        return fn(name, err);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (err) *err = -1;
-        return nullptr;
-    }
-}
-
-void ProbeExistingOpenVrCompositors() {
-    if (!g_origGetGenericInterface || IsOpenXrSessionActiveAnyApi()) {
-        return;
-    }
-    if (!GetModuleHandleW(L"vrclient.dll") && !GetModuleHandleW(L"vrclient_x64.dll")) {
-        return;
-    }
-
-    static const char* const kCompositorVersions[] = {
-        "IVRCompositor_029", "IVRCompositor_028", "IVRCompositor_027",
-        "IVRCompositor_026", "IVRCompositor_024", "IVRCompositor_022",
-        "IVRCompositor_021", "IVRCompositor_020", "IVRCompositor_016"
-    };
-
-    for (const char* ver : kCompositorVersions) {
-        int err = 0;
-        void* iface = SehGetGenericInterface(g_origGetGenericInterface, ver, &err);
-        if (iface && err == 0) {
-            HookCompositorInstance(ver, iface, false);
-        }
-    }
-}
-
 } // namespace
 
 bool InstallOpenVRHooksWithStatus() {
     if (g_openVrHooksInstalled.load(std::memory_order_acquire)) {
-        ProbeExistingOpenVrCompositors();
         return true;
     }
 
-    {
-        std::lock_guard<std::mutex> installLock(g_installMutex);
-        if (g_openVrHooksInstalled.load(std::memory_order_relaxed)) {
-            return true;
-        }
-
-        HMODULE mod = GetModuleHandleW(L"openvr_api.dll");
-        if (!mod) return false;
-
-        auto fn = reinterpret_cast<VRGetGenericInterfaceFn>(GetProcAddress(mod, "VR_GetGenericInterface"));
-        if (!fn) {
-            LogMessage(LogLevel::Error, "OpenVR Hook: VR_GetGenericInterface export not found in openvr_api.dll.");
-            return false;
-        }
-
-        const MH_STATUS stInit = MH_Initialize();
-        if (stInit != MH_OK && stInit != MH_ERROR_ALREADY_INITIALIZED) {
-            LogMessage(LogLevel::Error, "OpenVR Hook: MH_Initialize failed status=" + std::string(MH_StatusToString(stInit)));
-            return false;
-        }
-
-        void* origFn = nullptr;
-        const MH_STATUS stCreate = MH_CreateHook(reinterpret_cast<void*>(fn),
-                                                 reinterpret_cast<void*>(&HookedVRGetGenericInterface),
-                                                 &origFn);
-        if (stCreate != MH_OK || !origFn) {
-            LogMessage(LogLevel::Error, "OpenVR Hook: MH_CreateHook failed on VR_GetGenericInterface status=" +
-                       std::string(MH_StatusToString(stCreate)));
-            return false;
-        }
-
-        g_origGetGenericInterface = reinterpret_cast<VRGetGenericInterfaceFn>(origFn);
-        const MH_STATUS stEnable = MH_EnableHook(reinterpret_cast<void*>(fn));
-        if (stEnable != MH_OK && stEnable != MH_ERROR_ENABLED) {
-            g_origGetGenericInterface = nullptr;
-            MH_RemoveHook(reinterpret_cast<void*>(fn));
-            LogMessage(LogLevel::Error, "OpenVR Hook: MH_EnableHook failed on VR_GetGenericInterface status=" +
-                       std::string(MH_StatusToString(stEnable)));
-            return false;
-        }
-
-        g_openVrHooksInstalled.store(true, std::memory_order_release);
-        LARGE_INTEGER qpcNow{};
-        QueryPerformanceCounter(&qpcNow);
-        LogMessage(LogLevel::Info, "OpenVR VR_GetGenericInterface hook installed [target=" +
-                   PtrToHex(reinterpret_cast<const void*>(fn)) + ", trampoline=" + PtrToHex(origFn) +
-                   ", qpc=" + std::to_string(qpcNow.QuadPart) + "].");
+    std::lock_guard<std::mutex> installLock(g_installMutex);
+    if (g_openVrHooksInstalled.load(std::memory_order_relaxed)) {
+        return true;
     }
 
-    ProbeExistingOpenVrCompositors();
+    HMODULE mod = GetModuleHandleW(L"openvr_api.dll");
+    if (!mod) return false;
+
+    auto fn = reinterpret_cast<VRGetGenericInterfaceFn>(GetProcAddress(mod, "VR_GetGenericInterface"));
+    if (!fn) {
+        LogMessage(LogLevel::Error, "OpenVR Hook: VR_GetGenericInterface export not found in openvr_api.dll.");
+        return false;
+    }
+
+    const MH_STATUS stInit = MH_Initialize();
+    if (stInit != MH_OK && stInit != MH_ERROR_ALREADY_INITIALIZED) {
+        LogMessage(LogLevel::Error, "OpenVR Hook: MH_Initialize failed status=" + std::string(MH_StatusToString(stInit)));
+        return false;
+    }
+
+    void* origFn = nullptr;
+    const MH_STATUS stCreate = MH_CreateHook(reinterpret_cast<void*>(fn),
+                                             reinterpret_cast<void*>(&HookedVRGetGenericInterface),
+                                             &origFn);
+    if (stCreate != MH_OK || !origFn) {
+        LogMessage(LogLevel::Error, "OpenVR Hook: MH_CreateHook failed on VR_GetGenericInterface status=" +
+                   std::string(MH_StatusToString(stCreate)));
+        return false;
+    }
+
+    g_origGetGenericInterface = reinterpret_cast<VRGetGenericInterfaceFn>(origFn);
+    const MH_STATUS stEnable = MH_EnableHook(reinterpret_cast<void*>(fn));
+    if (stEnable != MH_OK && stEnable != MH_ERROR_ENABLED) {
+        g_origGetGenericInterface = nullptr;
+        MH_RemoveHook(reinterpret_cast<void*>(fn));
+        LogMessage(LogLevel::Error, "OpenVR Hook: MH_EnableHook failed on VR_GetGenericInterface status=" +
+                   std::string(MH_StatusToString(stEnable)));
+        return false;
+    }
+
+    g_openVrHooksInstalled.store(true, std::memory_order_release);
+    LARGE_INTEGER qpcNow{};
+    QueryPerformanceCounter(&qpcNow);
+    LogMessage(LogLevel::Info, "OpenVR VR_GetGenericInterface hook installed [target=" +
+               PtrToHex(reinterpret_cast<const void*>(fn)) + ", trampoline=" + PtrToHex(origFn) +
+               ", qpc=" + std::to_string(qpcNow.QuadPart) + "].");
     return true;
 }
 
