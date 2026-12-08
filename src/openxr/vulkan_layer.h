@@ -9,6 +9,7 @@ struct OpenXrVulkanSync {
     std::atomic<bool> openXrSessionActive{ false };
     std::atomic<bool> openXrOwnsDxPipeline{ false };
     std::atomic<bool> vulkanPresentActive{ false };
+    std::atomic<bool> vulkanTornDown{ false };
     std::atomic<double> resolvedHz{ 90.0 };
     std::atomic<double> resolvedDivisor{ 1.0 };
     std::atomic<double> rawPanelHz{ 90.0 };

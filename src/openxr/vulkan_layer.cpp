@@ -338,6 +338,7 @@ VKAPI_ATTR void VKAPI_CALL Layer_vkDestroyDevice(VkDevice device, const void* pA
         std::lock_guard<std::mutex> lock(g_vkPacingMutex);
         auto& sync = vrpacing::GetOpenXrVulkanSync();
         if (sync.vulkanPresentActive.exchange(false, std::memory_order_relaxed)) {
+            sync.vulkanTornDown.store(true, std::memory_order_relaxed);
             FlushVulkanPacingStatsLocked("DestroyDevice");
         }
     }
@@ -383,6 +384,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Layer_vkQueuePresentKHR(VkQueue queue, const VkPr
             vrpacing::LogMessage(vrpacing::LogLevel::Info, "Vulkan Layer: Active OpenXR/Vulkan session detected; vkQueuePresentKHR atomic limiter engaged.");
         }
 
+        sync.vulkanTornDown.store(false, std::memory_order_relaxed);
         sync.vulkanPresentActive.store(true, std::memory_order_relaxed);
         g_vkShm.SyncConfig(g_vkCfg);
 

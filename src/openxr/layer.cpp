@@ -649,6 +649,7 @@ XrResult XRAPI_CALL Impl_xrCreateSession(XrInstance instance, const XrSessionCre
 
         auto& vkSync = GetOpenXrVulkanSync();
         vkSync.vulkanPresentActive.store(false, std::memory_order_relaxed);
+        vkSync.vulkanTornDown.store(false, std::memory_order_relaxed);
         vkSync.openXrOwnsDxPipeline.store((g_d3d11Device || g_d3d12Device), std::memory_order_relaxed);
 
         if (g_d3d11Device && !IsCurrentProcessBlacklisted()) {
@@ -698,6 +699,7 @@ XrResult XRAPI_CALL Impl_xrDestroySession(XrSession session) {
     SetOpenXrSessionActive(false);
     GetOpenXrVulkanSync().openXrOwnsDxPipeline.store(false, std::memory_order_relaxed);
     GetOpenXrVulkanSync().vulkanPresentActive.store(false, std::memory_order_relaxed);
+    GetOpenXrVulkanSync().vulkanTornDown.store(false, std::memory_order_relaxed);
     g_vdxrBridgeStandby.store(false, std::memory_order_relaxed);
     g_vdxrBridgeActive.store(false, std::memory_order_relaxed);
     g_vdxrWarmupFrames.store(0, std::memory_order_relaxed);
@@ -1328,6 +1330,7 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
     const double reportedRawHz = (s_panelHz <= 60.5) ? (s_panelHz * 2.0) : s_panelHz;
     const uint32_t reportedSsw = (s_sswHalfRateActive || (s_panelHz <= 60.5) || manualSubRate) ? 1u : 0u;
     const bool vulkanOwnsPacing = (!g_d3d11Device && !g_d3d12Device && vkSync.vulkanPresentActive.load(std::memory_order_relaxed));
+    const bool vulkanTornDown = (!g_d3d11Device && !g_d3d12Device && !vulkanOwnsPacing && vkSync.vulkanTornDown.load(std::memory_order_relaxed));
 
     vkSync.resolvedHz.store(hz, std::memory_order_relaxed);
     vkSync.resolvedDivisor.store(activeDivisor, std::memory_order_relaxed);
@@ -1337,7 +1340,7 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
     double targetFps = 0.0;
     g_xrPacingDiag.warmupReady = (s_warmupFrames >= 30);
 
-    if (!vulkanOwnsPacing && g_cfg.pacing.enabled && s_warmupFrames >= 30) {
+    if (!vulkanOwnsPacing && !vulkanTornDown && g_cfg.pacing.enabled && s_warmupFrames >= 30) {
         LimitInputs lim{};
         lim.hz = hz;
         lim.offsetFps = g_cfg.pacing.offsetFps;
@@ -1349,7 +1352,7 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
         g_limiter.WaitBeforeRuntime();
     } else {
         g_xrPacingDiag.endTargetPeriodMs = (hz > 10.0) ? (1000.0 / (hz / activeDivisor)) : 0.0;
-        if (!g_cfg.pacing.enabled || vulkanOwnsPacing) {
+        if (!g_cfg.pacing.enabled || vulkanOwnsPacing || vulkanTornDown) {
             g_limiter.ResetPhase();
         }
     }
@@ -1401,7 +1404,7 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
         if (s_lastWaitExitQpc > 0) {
             const int64_t exitDeltaTicks = afterWaitQpc.QuadPart - s_lastWaitExitQpc;
             const double dt = static_cast<double>(exitDeltaTicks) / static_cast<double>(s_qpcFreq);
-            if (!vulkanOwnsPacing && g_cfg.pacing.enabled && s_warmupFrames >= 30 && g_limiter.PeriodTicks() > 0) {
+            if (!vulkanOwnsPacing && !vulkanTornDown && g_cfg.pacing.enabled && s_warmupFrames >= 30 && g_limiter.PeriodTicks() > 0) {
                 const int64_t tolTicks = (std::max)(int64_t{1}, static_cast<int64_t>(std::llround(0.0001 * static_cast<double>(s_qpcFreq))));
                 if (exitDeltaTicks < (g_limiter.PeriodTicks() - tolTicks)) {
                     ++g_xrPacingDiag.runtimeUnderCapCount;
@@ -1454,7 +1457,7 @@ XrResult XRAPI_CALL Impl_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
         s_lastWaitExitQpc = afterWaitQpc.QuadPart;
     }
 
-    if (!vulkanOwnsPacing) {
+    if (!vulkanOwnsPacing && !vulkanTornDown) {
         const wchar_t* apiLabel = g_d3d11Device ? L"OpenXR (D3D11)" : (g_d3d12Use11On12 ? L"OpenXR (D3D12)" : L"OpenXR (VDXR Bridge)");
         int32_t vrsStatus = 0;
         if (IsOpenCompositeActive() || IsCurrentProcessVrsAutoExcluded()) {
