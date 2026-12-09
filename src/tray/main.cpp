@@ -376,35 +376,30 @@ void LogSessionSummaryAndReset() {
 
     g_advisor.Ingest(*g_shared);
     const auto sm = g_advisor.GetSessionMetrics();
-    const auto rep = g_advisor.GetReport();
-    std::string advisorUtf8 = WideToUtf8String(rep.summaryLine);
-    if (advisorUtf8.empty()) {
-        advisorUtf8 = "Advisor: No verdict recorded";
-    }
 
-    if (advisorUtf8.rfind("Advisor: ", 0) == 0) {
-        advisorUtf8.erase(0, 9);
-    }
-
-    char summaryBuf[512]{};
+    char summaryBuf[768]{};
     if (sm.frameCount > 0 && sm.avgFps > 1.0) {
+        const std::string capPart = !sm.capModeLabel.empty() ? (" | Cap=" + sm.capModeLabel) : "";
         std::snprintf(summaryBuf, sizeof(summaryBuf),
-                      "Session Summary [%s]: Frames=%llu | Avg=%.1f FPS (%.2f ms) | p99=%.1f ms | 1%% Low=%.1f FPS | OnBudget=%.1f%% | Stalls>500ms=%llu | EndState: %s",
+                      "Session Summary [%s] (full session, excl. >100ms loads): Frames=%llu%s | Avg=%.1f FPS (%.2f ms) | p99=%.1f ms | 1%% Low=%.1f FPS | OnBudget=%.1f%% | Hitches(>100ms)=%llu | Stalls>500ms=%llu | SessionAdvice (based on full-session continuous avg): %s",
                       procUtf8.c_str(),
                       static_cast<unsigned long long>(sm.frameCount),
+                      capPart.c_str(),
                       sm.avgFps, sm.avgMs, sm.p99Ms, sm.onePercentLowFps,
-                      sm.onBudgetPct, static_cast<unsigned long long>(sm.stallsOver500Ms),
-                      advisorUtf8.c_str());
+                      sm.onBudgetPct,
+                      static_cast<unsigned long long>(sm.hitchesOver100Ms),
+                      static_cast<unsigned long long>(sm.stallsOver500Ms),
+                      sm.sessionAdvice.c_str());
     } else if (g_advisor.GetAvgFps() > 1.0) {
         const double avgFps = g_advisor.GetAvgFps();
         const double avgMs = 1000.0 / avgFps;
         std::snprintf(summaryBuf, sizeof(summaryBuf),
-                      "Session Summary [%s]: Avg=%.1f FPS (%.2f ms) | 1%% Low=%.1f FPS | %s",
-                      procUtf8.c_str(), avgFps, avgMs, g_advisor.GetOnePercentLowFps(), advisorUtf8.c_str());
+                      "Session Summary [%s]: Avg=%.1f FPS (%.2f ms) | 1%% Low=%.1f FPS | SessionAdvice: %s",
+                      procUtf8.c_str(), avgFps, avgMs, g_advisor.GetOnePercentLowFps(), sm.sessionAdvice.c_str());
     } else {
         std::snprintf(summaryBuf, sizeof(summaryBuf),
-                      "Session Summary [%s]: %s",
-                      procUtf8.c_str(), advisorUtf8.c_str());
+                      "Session Summary [%s]: SessionAdvice: %s",
+                      procUtf8.c_str(), sm.sessionAdvice.c_str());
     }
 
     vrpacing::LogMessage(vrpacing::LogLevel::Info, summaryBuf);

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <deque>
+#include <string>
 #include <vector>
 
 #include "vrpacing/shared_state.h"
@@ -33,7 +34,14 @@ struct SessionMetrics {
     double p99Ms = 0.0;
     double onePercentLowFps = 0.0;
     double onBudgetPct = 0.0;
+    uint64_t hitchesOver100Ms = 0;
     uint64_t stallsOver500Ms = 0;
+    double cap = 0.0;
+    bool isSsw = false;
+    double targetHz = 0.0;
+    double panelHz = 0.0;
+    std::string capModeLabel;
+    std::string sessionAdvice;
 };
 
 class TelemetryAnalyzer {
@@ -66,11 +74,8 @@ public:
     void Reset() {
         shortWindowMs_.clear();
         evalWindowMs_.clear();
-        sessionHist_.fill(0);
-        sessionFrameCount_ = 0;
-        sessionTotalMs_ = 0.0;
-        sessionOnBudgetCount_ = 0;
-        sessionStallsOver500Ms_ = 0;
+        currentSession_ = SessionBucket{};
+        dominantSession_ = SessionBucket{};
         graphHistoryMs_.fill(0.0f);
         lastPid_ = 0;
         lastAppliedCap_ = 0.0;
@@ -105,13 +110,19 @@ public:
         }
 
         if (shm.appliedCap > 0.0) {
+            bool isSsw = false;
+            double targetHz = shm.effectiveHz;
+            double panelHz = shm.rawPanelHz;
+            if (shm.effectiveHz >= 10.0) {
+                ResolveDisplayMode(shm, isSsw, targetHz, panelHz);
+            }
+
             if (lastAppliedCap_ > 0.0 && std::abs(shm.appliedCap - lastAppliedCap_) > 0.5) {
+                if (currentSession_.frameCount > dominantSession_.frameCount) {
+                    dominantSession_ = currentSession_;
+                }
+                currentSession_ = SessionBucket{};
                 shortWindowMs_.clear();
-                sessionHist_.fill(0);
-                sessionFrameCount_ = 0;
-                sessionTotalMs_ = 0.0;
-                sessionOnBudgetCount_ = 0;
-                sessionStallsOver500Ms_ = 0;
                 smoothedGraphMs_ = 0.0f;
                 graphHistoryMs_.fill(0.0f);
                 hasLatchedVerdict_ = false;
@@ -119,6 +130,20 @@ public:
             }
             lastAppliedCap_ = shm.appliedCap;
             lastDivisor_ = shm.frameGenDivisor;
+            currentSession_.cap = shm.appliedCap;
+            if (shm.effectiveHz >= 10.0) {
+                currentSession_.isSsw = isSsw;
+                currentSession_.targetHz = targetHz;
+                currentSession_.panelHz = panelHz;
+            }
+        } else if (currentSession_.targetHz < 10.0 && shm.effectiveHz >= 10.0) {
+            bool isSsw = false;
+            double targetHz = shm.effectiveHz;
+            double panelHz = shm.rawPanelHz;
+            ResolveDisplayMode(shm, isSsw, targetHz, panelHz);
+            currentSession_.isSsw = isSsw;
+            currentSession_.targetHz = targetHz;
+            currentSession_.panelHz = panelHz;
         }
 
         const uint32_t writeIdx = shm.frameTimeWriteIdx % 256u;
@@ -139,7 +164,7 @@ public:
             }
             if (dtMs > 500.0f) {
                 if (initialCollectionDone_) {
-                    sessionStallsOver500Ms_++;
+                    currentSession_.stallsOver500Ms++;
                 }
                 continue;
             }
@@ -155,18 +180,22 @@ public:
             }
 
             if (initialCollectionDone_) {
-                const size_t bin = std::min<size_t>(
-                    kHistMaxBin,
-                    static_cast<size_t>(std::lround(static_cast<double>(dtMs) * 10.0)));
-                sessionHist_[bin]++;
-                sessionTotalMs_ += static_cast<double>(dtMs);
-                sessionFrameCount_++;
-                const double targetCapForBudget = (shm.appliedCap > 0.0)
-                    ? shm.appliedCap
-                    : ((shm.effectiveHz > 10.0) ? shm.effectiveHz : 0.0);
-                const double budgetMs = (targetCapForBudget > 0.0) ? ((1000.0 / targetCapForBudget) + 0.5) : 0.0;
-                if (budgetMs > 0.0 && static_cast<double>(dtMs) <= budgetMs) {
-                    sessionOnBudgetCount_++;
+                if (dtMs > 100.0f) {
+                    currentSession_.hitchesOver100Ms++;
+                } else {
+                    const size_t bin = std::min<size_t>(
+                        kHistMaxBin,
+                        static_cast<size_t>(std::lround(static_cast<double>(dtMs) * 10.0)));
+                    currentSession_.hist[bin]++;
+                    currentSession_.totalMs += static_cast<double>(dtMs);
+                    currentSession_.frameCount++;
+                    const double targetCapForBudget = (shm.appliedCap > 0.0)
+                        ? shm.appliedCap
+                        : ((shm.effectiveHz > 10.0) ? shm.effectiveHz : 0.0);
+                    const double budgetMs = (targetCapForBudget > 0.0) ? ((1000.0 / targetCapForBudget) + 0.5) : 0.0;
+                    if (budgetMs > 0.0 && static_cast<double>(dtMs) <= budgetMs) {
+                        currentSession_.onBudgetCount++;
+                    }
                 }
             }
 
@@ -196,25 +225,50 @@ public:
     size_t GetSampleCount() const { return evalWindowMs_.size(); }
 
     SessionMetrics GetSessionMetrics() const {
+        const SessionBucket& best = (dominantSession_.frameCount > currentSession_.frameCount)
+            ? dominantSession_
+            : currentSession_;
+
         SessionMetrics out{};
-        out.stallsOver500Ms = sessionStallsOver500Ms_;
-        if (sessionFrameCount_ == 0 || sessionTotalMs_ <= 0.001) {
+        out.hitchesOver100Ms = best.hitchesOver100Ms;
+        out.stallsOver500Ms = best.stallsOver500Ms;
+        out.cap = best.cap;
+        out.isSsw = best.isSsw;
+        out.targetHz = best.targetHz;
+        out.panelHz = best.panelHz;
+
+        if (best.targetHz >= 10.0) {
+            char modeBuf[64]{};
+            if (best.cap > 0.0) {
+                if (best.isSsw) {
+                    std::snprintf(modeBuf, sizeof(modeBuf), "%.2f FPS (%.0f/%.0f Hz SSW)", best.cap, best.targetHz, best.panelHz);
+                } else {
+                    std::snprintf(modeBuf, sizeof(modeBuf), "%.2f FPS (%.0f Hz Native)", best.cap, best.panelHz);
+                }
+            } else {
+                std::snprintf(modeBuf, sizeof(modeBuf), "Uncapped (%.0f Hz)", best.panelHz);
+            }
+            out.capModeLabel = modeBuf;
+        }
+
+        if (best.frameCount == 0 || best.totalMs <= 0.001) {
+            out.sessionAdvice = "Session too short (<150 frames)";
             return out;
         }
 
-        out.frameCount = sessionFrameCount_;
-        out.avgMs = sessionTotalMs_ / static_cast<double>(sessionFrameCount_);
+        out.frameCount = best.frameCount;
+        out.avgMs = best.totalMs / static_cast<double>(best.frameCount);
         out.avgFps = (out.avgMs > 0.001) ? (1000.0 / out.avgMs) : 0.0;
-        out.onBudgetPct = (static_cast<double>(sessionOnBudgetCount_) * 100.0) /
-                          static_cast<double>(sessionFrameCount_);
+        out.onBudgetPct = (static_cast<double>(best.onBudgetCount) * 100.0) /
+                          static_cast<double>(best.frameCount);
 
-        const uint64_t k = std::max<uint64_t>(1, sessionFrameCount_ / 100);
+        const uint64_t k = std::max<uint64_t>(1, best.frameCount / 100);
         uint64_t remaining = k;
         double sumWorstMs = 0.0;
         double p99Ms = 0.0;
 
         for (size_t b = kHistMaxBin + 1; b-- > 0 && remaining > 0;) {
-            const uint32_t cnt = sessionHist_[b];
+            const uint32_t cnt = best.hist[b];
             if (cnt == 0) continue;
             const uint64_t take = std::min<uint64_t>(remaining, static_cast<uint64_t>(cnt));
             const double binMs = static_cast<double>(b) * 0.1;
@@ -228,11 +282,45 @@ public:
         out.p99Ms = p99Ms;
         const double meanWorstMs = sumWorstMs / static_cast<double>(k);
         out.onePercentLowFps = (meanWorstMs > 0.001) ? (1000.0 / meanWorstMs) : 0.0;
+
+        if (out.frameCount < 150) {
+            out.sessionAdvice = "Session too short (<150 frames)";
+        } else if (best.targetHz < 10.0) {
+            out.sessionAdvice = "No active display rate recorded";
+        } else {
+            const double evalCap = (best.cap > 0.0) ? best.cap : (best.targetHz - 0.10);
+            const bool sessionSustained = (out.onBudgetPct >= 90.0) ||
+                                          (evalCap > 0.0 && out.avgFps >= (evalCap - 1.5));
+            const AdvisorReport rep = BuildAdvisorReport(
+                best.isSsw, best.targetHz, best.panelHz, evalCap, out.avgFps, sessionSustained);
+            std::string advice;
+            for (size_t idx = 0; rep.summaryLine[idx] != L'\0'; ++idx) {
+                const wchar_t ch = rep.summaryLine[idx];
+                advice.push_back((ch <= 0x7Fu) ? static_cast<char>(ch) : '?');
+            }
+            if (advice.rfind("Advisor: ", 0) == 0) {
+                advice.erase(0, 9);
+            }
+            out.sessionAdvice = advice;
+        }
         return out;
     }
 
 private:
-    static constexpr size_t kHistMaxBin = 5000; // 0.0 ms to 500.0 ms in 0.1 ms bins (~20 KB fixed)
+    static constexpr size_t kHistMaxBin = 1000; // 0.0 ms to 100.0 ms in 0.1 ms bins (~4 KB fixed; excludes >100ms loads/hitches)
+
+    struct SessionBucket {
+        std::array<uint32_t, kHistMaxBin + 1> hist{};
+        uint64_t frameCount = 0;
+        double totalMs = 0.0;
+        uint64_t onBudgetCount = 0;
+        uint64_t hitchesOver100Ms = 0;
+        uint64_t stallsOver500Ms = 0;
+        double cap = 0.0;
+        bool isSsw = false;
+        double targetHz = 0.0;
+        double panelHz = 0.0;
+    };
 
     void PushSmoothedGraphSample(const SharedState& /*shm*/, float batchMeanMs) {
         // Plot measured batch frametimes with light damping and no artificial clamping.
@@ -275,6 +363,69 @@ private:
         }
     }
 
+    static AdvisorReport BuildAdvisorReport(bool isSsw,
+                                            double targetHz,
+                                            double panelHz,
+                                            double cap,
+                                            double avgFps,
+                                            bool isSustained) {
+        AdvisorReport rawReport;
+        if (isSustained) {
+            rawReport.state = static_cast<int32_t>(AdvisorState::Sustained);
+            if (isSsw) {
+                swprintf_s(rawReport.summaryLine,
+                           L"Advisor: Target Sustained | %.2f FPS Cap (%.0f/%.0f Hz SSW)",
+                           cap, targetHz, panelHz);
+            } else {
+                swprintf_s(rawReport.summaryLine,
+                           L"Advisor: Target Sustained | %.2f FPS Cap (%.0f Hz Native)",
+                           cap, panelHz);
+            }
+            return rawReport;
+        }
+
+        rawReport.state = static_cast<int32_t>(AdvisorState::NotSustained);
+
+        if (avgFps >= 73.0) {
+            constexpr double kPanelModes[] = { 120.0, 100.0, 96.0, 90.0, 80.0, 72.0 };
+            double bestNativeHz = 72.0;
+            for (double modeHz : kPanelModes) {
+                if (avgFps >= (modeHz + 1.0)) {
+                    bestNativeHz = modeHz;
+                    break;
+                }
+            }
+            swprintf_s(rawReport.summaryLine,
+                       L"Advisor: Try %.0f Hz Native (%.1f FPS) | Or 60/120 Hz SSW (59.9 FPS)",
+                       bestNativeHz, bestNativeHz - 0.1);
+        } else if (avgFps >= 61.0) {
+            swprintf_s(rawReport.summaryLine,
+                       L"Advisor: Try 60/120 Hz SSW (59.9 FPS) | Or lower res for 72 Hz");
+        } else if (avgFps >= 37.0) {
+            double sswTarget = 36.0;
+            double sswPanel = 72.0;
+            double sswCap = 35.9;
+
+            if (avgFps >= 51.0) {
+                sswTarget = 50.0; sswPanel = 100.0; sswCap = 49.9;
+            } else if (avgFps >= 49.0) {
+                sswTarget = 48.0; sswPanel = 96.0; sswCap = 47.9;
+            } else if (avgFps >= 46.0) {
+                sswTarget = 45.0; sswPanel = 90.0; sswCap = 44.9;
+            } else if (avgFps >= 41.0) {
+                sswTarget = 40.0; sswPanel = 80.0; sswCap = 39.9;
+            }
+
+            swprintf_s(rawReport.summaryLine,
+                       L"Advisor: Try %.0f/%.0f Hz SSW Always On (%.1f FPS cap)",
+                       sswTarget, sswPanel, sswCap);
+        } else {
+            swprintf_s(rawReport.summaryLine,
+                       L"Advisor: Below 36 FPS SSW floor - Reduce resolution or settings");
+        }
+        return rawReport;
+    }
+
     void EvaluateAdvisor(const SharedState& shm) {
         AdvisorReport rawReport;
 
@@ -304,59 +455,8 @@ private:
 
         const bool wasSustained = hasLatchedVerdict_ && (currentReport_.state == static_cast<int32_t>(AdvisorState::Sustained));
         const double sustainThreshold = wasSustained ? (cap - 3.0) : (cap - 1.5);
-
-        if (cap > 0.0 && avgFps_ >= sustainThreshold) {
-            rawReport.state = static_cast<int32_t>(AdvisorState::Sustained);
-            if (isSsw) {
-                swprintf_s(rawReport.summaryLine,
-                           L"Advisor: Target Sustained | %.2f FPS Cap (%.0f/%.0f Hz SSW)",
-                           cap, targetHz, panelHz);
-            } else {
-                swprintf_s(rawReport.summaryLine,
-                           L"Advisor: Target Sustained | %.2f FPS Cap (%.0f Hz Native)",
-                           cap, panelHz);
-            }
-        } else {
-            rawReport.state = static_cast<int32_t>(AdvisorState::NotSustained);
-
-            if (avgFps_ >= 73.0) {
-                constexpr double kPanelModes[] = { 120.0, 100.0, 96.0, 90.0, 80.0, 72.0 };
-                double bestNativeHz = 72.0;
-                for (double modeHz : kPanelModes) {
-                    if (avgFps_ >= (modeHz + 1.0)) {
-                        bestNativeHz = modeHz;
-                        break;
-                    }
-                }
-                swprintf_s(rawReport.summaryLine,
-                           L"Advisor: Try %.0f Hz Native (%.1f FPS) | Or 60/120 Hz SSW (59.9 FPS)",
-                           bestNativeHz, bestNativeHz - 0.1);
-            } else if (avgFps_ >= 61.0) {
-                swprintf_s(rawReport.summaryLine,
-                           L"Advisor: Try 60/120 Hz SSW (59.9 FPS) | Or lower res for 72 Hz");
-            } else if (avgFps_ >= 37.0) {
-                double sswTarget = 36.0;
-                double sswPanel = 72.0;
-                double sswCap = 35.9;
-
-                if (avgFps_ >= 51.0) {
-                    sswTarget = 50.0; sswPanel = 100.0; sswCap = 49.9;
-                } else if (avgFps_ >= 49.0) {
-                    sswTarget = 48.0; sswPanel = 96.0; sswCap = 47.9;
-                } else if (avgFps_ >= 46.0) {
-                    sswTarget = 45.0; sswPanel = 90.0; sswCap = 44.9;
-                } else if (avgFps_ >= 41.0) {
-                    sswTarget = 40.0; sswPanel = 80.0; sswCap = 39.9;
-                }
-
-                swprintf_s(rawReport.summaryLine,
-                           L"Advisor: Try %.0f/%.0f Hz SSW Always On (%.1f FPS cap)",
-                           sswTarget, sswPanel, sswCap);
-            } else {
-                swprintf_s(rawReport.summaryLine,
-                           L"Advisor: Below 36 FPS SSW floor - Reduce resolution or settings");
-            }
-        }
+        const bool isSustained = (cap > 0.0 && avgFps_ >= sustainThreshold);
+        rawReport = BuildAdvisorReport(isSsw, targetHz, panelHz, cap, avgFps_, isSustained);
 
         if (!hasLatchedVerdict_) {
             hasLatchedVerdict_ = true;
@@ -394,11 +494,8 @@ private:
 
     std::deque<float> shortWindowMs_;
     std::deque<float> evalWindowMs_;
-    std::array<uint32_t, kHistMaxBin + 1> sessionHist_{};
-    uint64_t sessionFrameCount_ = 0;
-    double sessionTotalMs_ = 0.0;
-    uint64_t sessionOnBudgetCount_ = 0;
-    uint64_t sessionStallsOver500Ms_ = 0;
+    SessionBucket currentSession_{};
+    SessionBucket dominantSession_{};
     std::array<float, 180> graphHistoryMs_{};
     std::vector<float> scratch_;
 

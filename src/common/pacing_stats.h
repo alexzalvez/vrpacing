@@ -16,6 +16,8 @@ public:
     struct Summary {
         uint64_t frames = 0;
         uint64_t underCap = 0;
+        uint64_t hitchesOver100Ms = 0;
+        uint64_t stallsOver500Ms = 0;
         double avgMs = 0.0;
         double avgFps = 0.0;
         double p99Ms = 0.0;
@@ -29,12 +31,22 @@ public:
         frames_ = 0;
         onBudget_ = 0;
         underCap_ = 0;
+        hitchesOver100Ms_ = 0;
+        stallsOver500Ms_ = 0;
         totalMs_ = 0.0;
         maxMs_ = 0.0;
     }
 
     void AddSample(double dtMs, double targetPeriodMs) {
-        if (dtMs <= 1.0 || dtMs > 250.0) {
+        if (dtMs <= 1.0) {
+            return;
+        }
+        if (dtMs > 500.0) {
+            stallsOver500Ms_++;
+            return;
+        }
+        if (dtMs > 100.0) {
+            hitchesOver100Ms_++;
             return;
         }
         const size_t bin = (std::min)(kMaxBin, static_cast<size_t>(std::lround(dtMs * 10.0)));
@@ -58,6 +70,8 @@ public:
         Summary out{};
         out.frames = frames_;
         out.underCap = underCap_;
+        out.hitchesOver100Ms = hitchesOver100Ms_;
+        out.stallsOver500Ms = stallsOver500Ms_;
         out.maxMs = maxMs_;
         if (frames_ == 0 || totalMs_ <= 0.001) {
             return out;
@@ -95,6 +109,8 @@ private:
     uint64_t frames_ = 0;
     uint64_t onBudget_ = 0;
     uint64_t underCap_ = 0;
+    uint64_t hitchesOver100Ms_ = 0;
+    uint64_t stallsOver500Ms_ = 0;
     double totalMs_ = 0.0;
     double maxMs_ = 0.0;
 };

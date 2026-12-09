@@ -233,9 +233,9 @@ void FlushOpenXrDiagnosticsLog() {
         ? ((static_cast<double>(g_xrPacingDiag.hmdDroppedSlots) * 100.0) / static_cast<double>(g_xrPacingDiag.hmdFrames))
         : 0.0;
 
-    char diagBuf[384]{};
+    char diagBuf[448]{};
     std::snprintf(diagBuf, sizeof(diagBuf),
-                  "OpenXR Pacing Diagnostics: MaxTimerWakeOvershootUs=%.1f | LimiterUnderCap=%llu/%llu | RuntimeUnderCap=%llu | HmdDropped=%llu/%llu (%.2f%%, MaxGap=%.1fms, Period=%.1f/%.1fms) | EndFrame(n=%llu, Avg=%.2fms, p99=%.1fms, 1%%Low=%.1f, OnBudget=%.1f%%)",
+                  "OpenXR Pacing Diagnostics: MaxTimerWakeOvershootUs=%.1f | LimiterUnderCap=%llu/%llu | RuntimeUnderCap=%llu | HmdDropped=%llu/%llu (%.2f%%, MaxGap=%.1fms, Period=%.1f/%.1fms) | EndFrame(n=%llu, Avg=%.2fms, p99=%.1fms, 1%%Low=%.1f, OnBudget=%.1f%%, Hitches=%llu)",
                   g_limiter.GetMaxTimerWakeOvershootUs(),
                   static_cast<unsigned long long>(g_limiter.GetLimiterUnderCapCount()),
                   static_cast<unsigned long long>(g_limiter.GetLimiterFrames()),
@@ -250,7 +250,8 @@ void FlushOpenXrDiagnosticsLog() {
                   endSum.avgMs,
                   endSum.p99Ms,
                   endSum.onePercentLowFps,
-                  endSum.onBudgetPct);
+                  endSum.onBudgetPct,
+                  static_cast<unsigned long long>(endSum.hitchesOver100Ms));
     LogMessage(LogLevel::Info, diagBuf);
     g_xrPacingDiag.Reset();
     g_limiter.ResetDiagnostics();

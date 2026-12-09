@@ -207,14 +207,16 @@ ChainStruct* FindLayerLinkInfo(const void* pNext, int32_t expectedType) {
 void FlushVulkanPacingStatsLocked(const char* reason) {
     const auto s = g_vkPresentStats.ComputeSummary();
     if (s.frames > 0) {
-        char buf[280]{};
+        char buf[320]{};
         std::snprintf(buf, sizeof(buf),
-                      "Vulkan Pacing Diagnostics (%s): Frames=%llu | Avg=%.2f ms (%.1f FPS) | p99=%.1f ms | 1%% Low=%.1f FPS | OnBudget=%.1f%% | LimiterUnderCap=%llu | PresentUnderCap=%llu | MaxTimerWakeOvershootUs=%.1f",
+                      "Vulkan Pacing Diagnostics (%s): Frames=%llu | Avg=%.2f ms (%.1f FPS) | p99=%.1f ms | 1%% Low=%.1f FPS | OnBudget=%.1f%% | LimiterUnderCap=%llu | PresentUnderCap=%llu | Hitches(>100ms)=%llu | Stalls>500ms=%llu | MaxTimerWakeOvershootUs=%.1f",
                       reason,
                       static_cast<unsigned long long>(s.frames),
                       s.avgMs, s.avgFps, s.p99Ms, s.onePercentLowFps, s.onBudgetPct,
                       static_cast<unsigned long long>(g_vkLimiter.GetLimiterUnderCapCount()),
                       static_cast<unsigned long long>(s.underCap),
+                      static_cast<unsigned long long>(s.hitchesOver100Ms),
+                      static_cast<unsigned long long>(s.stallsOver500Ms),
                       g_vkLimiter.GetMaxTimerWakeOvershootUs());
         vrpacing::LogMessage(vrpacing::LogLevel::Info, buf);
     }

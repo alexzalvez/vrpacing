@@ -154,7 +154,7 @@ void TestTelemetryAdvisorMode() {
     // Attach analyzer to the new PID at writeIdx=0 before pushing samples
     analyzer.Ingest(s);
 
-    // Warmup (90 frames) + steady session (100 valid frames: 99 at 16.70ms + 1 at 150ms + 1 stall at 600ms)
+    // Warmup (90 frames) + steady session (99 continuous at 16.70ms + 1 load hitch at 150ms + 1 stall at 600ms)
     for (int i = 0; i < 191; ++i) {
         const float dt = (i == 150) ? 150.0f : ((i == 180) ? 600.0f : 16.70f);
         const uint32_t idx = s.frameTimeWriteIdx % 256u;
@@ -167,17 +167,86 @@ void TestTelemetryAdvisorMode() {
     analyzer.Ingest(s);
 
     const auto sm = analyzer.GetSessionMetrics();
-    Check(sm.frameCount == 100, "advisor: histogram accumulates exact 100 post-warmup frames");
+    Check(sm.frameCount == 99, "advisor: continuous session excludes >100ms hitch from continuous count");
+    Check(sm.hitchesOver100Ms == 1, "advisor: counts 100-500ms load hitch separately");
     Check(sm.stallsOver500Ms == 1, "advisor: counts >500ms stall transparently");
-    Check(sm.onBudgetPct >= 98.5 && sm.onBudgetPct <= 99.5, "advisor: reports exact OnBudget percentage");
-    Check(sm.avgFps < 59.90, "advisor: session avg FPS respects cap with stutter included");
-    Check(sm.p99Ms >= 149.9 && sm.p99Ms <= 150.1, "advisor: histogram p99 captures exact 150.0ms hitch");
-    Check(sm.onePercentLowFps < 10.0, "advisor: session 1% low reflects real hitch");
+    Check(sm.onBudgetPct >= 99.9, "advisor: continuous OnBudget is 100%");
+    Check(sm.p99Ms >= 16.6 && sm.p99Ms <= 16.8, "advisor: continuous p99 unaffected by 150ms load hitch");
+    Check(sm.onePercentLowFps >= 59.0, "advisor: continuous 1% low unaffected by 150ms load hitch");
+    Check(sm.sessionAdvice.find("Session too short") != std::string::npos,
+          "advisor: <150 session frames reports session too short");
 
     // Teardown drop of appliedCap to 0.0 must preserve accumulated session frames
     s.appliedCap = 0.0;
     analyzer.Ingest(s);
-    Check(analyzer.GetSessionMetrics().frameCount == 100, "advisor: teardown appliedCap=0 preserves session summary");
+    Check(analyzer.GetSessionMetrics().frameCount == 99, "advisor: teardown appliedCap=0 preserves session summary");
+
+    // Verify dominant-regime preservation and full-session SessionAdvice across BetterVR-like teardown flip
+    vrpacing::TelemetryAnalyzer dominantTest;
+    vrpacing::SharedState b{};
+    b.activePid = 5252;
+    b.effectiveHz = 45.0;
+    b.rawPanelHz = 90.0;
+    b.appliedCap = 44.90;
+    b.sswActive = 1;
+    b.frameGenDivisor = 1.0;
+    dominantTest.Ingest(b);
+
+    for (int i = 0; i < 290; ++i) { // 90 warmup + 200 steady 44.90 FPS frames
+        const uint32_t idx = b.frameTimeWriteIdx % 256u;
+        b.frameTimesMs[idx] = 22.27f;
+        b.frameTimeWriteIdx = (idx + 1u) % 256u;
+        if ((i % 10) == 9) {
+            dominantTest.Ingest(b);
+        }
+    }
+    dominantTest.Ingest(b);
+
+    // Simulate 30 frames of teardown switching appliedCap to 89.90 FPS with slow shutdown frames
+    b.effectiveHz = 90.0;
+    b.sswActive = 0;
+    b.appliedCap = 89.90;
+    dominantTest.Ingest(b);
+    for (int i = 0; i < 30; ++i) {
+        const uint32_t idx = b.frameTimeWriteIdx % 256u;
+        b.frameTimesMs[idx] = 25.0f;
+        b.frameTimeWriteIdx = (idx + 1u) % 256u;
+        if ((i % 10) == 9) {
+            dominantTest.Ingest(b);
+        }
+    }
+    dominantTest.Ingest(b);
+
+    const auto domSm = dominantTest.GetSessionMetrics();
+    Check(domSm.frameCount == 200, "advisor: dominant session preserved across brief shutdown cap flip");
+    Check(domSm.onBudgetPct >= 99.9, "advisor: dominant session OnBudget preserved");
+    Check(domSm.sessionAdvice.find("Target Sustained") != std::string::npos &&
+          domSm.sessionAdvice.find("44.90 FPS Cap") != std::string::npos,
+          "advisor: full-session advice reflects sustained dominant regime");
+
+    // Verify full-session advice still recommends lowering target when continuous gameplay drops
+    vrpacing::TelemetryAnalyzer dropTest;
+    vrpacing::SharedState d{};
+    d.activePid = 6262;
+    d.effectiveHz = 45.0;
+    d.rawPanelHz = 90.0;
+    d.appliedCap = 44.90;
+    d.sswActive = 1;
+    d.frameGenDivisor = 1.0;
+    dropTest.Ingest(d);
+    for (int i = 0; i < 290; ++i) { // 90 warmup + 200 continuous 39.2 FPS frames
+        const uint32_t idx = d.frameTimeWriteIdx % 256u;
+        d.frameTimesMs[idx] = 25.5f;
+        d.frameTimeWriteIdx = (idx + 1u) % 256u;
+        if ((i % 10) == 9) {
+            dropTest.Ingest(d);
+        }
+    }
+    dropTest.Ingest(d);
+    const auto dropSm = dropTest.GetSessionMetrics();
+    Check(dropSm.onBudgetPct < 1.0 &&
+          dropSm.sessionAdvice.find("36/72 Hz SSW") != std::string::npos,
+          "advisor: full-session advice recommends step-down when continuous FPS misses target");
 }
 
 void TestPacingStats() {
@@ -188,9 +257,12 @@ void TestPacingStats() {
     stats.AddSample(21.90, 22.27);
     stats.AddSample(33.30, 22.27);
     stats.AddSample(400.0, 22.27);
+    stats.AddSample(600.0, 22.27);
 
     const auto sum = stats.ComputeSummary();
-    Check(sum.frames == 101, "pacing_stats: accumulates valid samples ignoring >250ms stalls");
+    Check(sum.frames == 101, "pacing_stats: accumulates <=100ms continuous samples separately");
+    Check(sum.hitchesOver100Ms == 1, "pacing_stats: counts 100-500ms hitches");
+    Check(sum.stallsOver500Ms == 1, "pacing_stats: counts >500ms stalls");
     Check(sum.underCap == 1, "pacing_stats: counts under-cap intervals below targetPeriod - 0.1ms");
     Check(sum.onBudgetPct >= 98.5 && sum.onBudgetPct <= 99.5, "pacing_stats: exact OnBudget%");
     Check(sum.p99Ms >= 33.2 && sum.p99Ms <= 33.4, "pacing_stats: captures p99 hitch");
