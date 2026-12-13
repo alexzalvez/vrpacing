@@ -142,6 +142,34 @@ uint32_t g_vrsTargetEyeH = 0;
 bool g_vrsLastEnabled = false;
 int g_vrsLastDebugMode = -1;
 
+struct VrsLoggedEyeRes {
+    uint32_t w;
+    uint32_t h;
+};
+std::mutex g_vrsLogMutex;
+std::vector<VrsLoggedEyeRes> g_vrsLoggedEyeResolutions;
+
+void ResetVrsTargetEyeLogHistory() {
+    std::lock_guard<std::mutex> lock(g_vrsLogMutex);
+    g_vrsLoggedEyeResolutions.clear();
+}
+
+bool ShouldLogVrsTargetEye(uint32_t w, uint32_t h) {
+    if (g_cfg.logging.level == "debug" || g_cfg.logging.level == "DEBUG" || g_cfg.logging.level == "Debug") {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(g_vrsLogMutex);
+    for (const auto& entry : g_vrsLoggedEyeResolutions) {
+        if (entry.w == w && entry.h == h) {
+            return false;
+        }
+    }
+    if (g_vrsLoggedEyeResolutions.size() < 32) {
+        g_vrsLoggedEyeResolutions.push_back({ w, h });
+    }
+    return true;
+}
+
 struct OpenXrPacingDiagnostics {
     uint64_t runtimeUnderCapCount = 0;
     uint64_t hmdFrames = 0;
@@ -644,6 +672,7 @@ XrResult XRAPI_CALL Impl_xrCreateSession(XrInstance instance, const XrSessionCre
         g_vrsTargetEyeH = 0;
         g_vrsLastEnabled = false;
         g_vrsLastDebugMode = -1;
+        ResetVrsTargetEyeLogHistory();
         g_xrPacingDiag.Reset();
         g_limiter.ResetDiagnostics();
         g_limiter.ResetPhase();
@@ -695,6 +724,7 @@ XrResult XRAPI_CALL Impl_xrDestroySession(XrSession session) {
     g_vrsTargetEyeH = 0;
     g_vrsLastEnabled = false;
     g_vrsLastDebugMode = -1;
+    ResetVrsTargetEyeLogHistory();
     g_swapchains.clear();
     g_openXrD3D11Active.store(false, std::memory_order_relaxed);
     SetOpenXrSessionActive(false);
@@ -1511,7 +1541,8 @@ XrResult XRAPI_CALL Impl_xrEndFrame(XrSession session, const XrFrameEndInfo* fra
             if (projEyeW > 0 && projEyeH > 0) {
                 const bool ffr12Enabled = !IsOpenCompositeActive() && !IsCurrentProcessVrsAutoExcluded() && (g_cfg.ffr.openxrEnabled || (g_cfg.vrs12.debugMode > 0));
                 const int dbg12 = g_cfg.vrs12.debugMode;
-                if (projEyeW != g_vrsTargetEyeW || projEyeH != g_vrsTargetEyeH) {
+                if ((projEyeW != g_vrsTargetEyeW || projEyeH != g_vrsTargetEyeH) &&
+                    ShouldLogVrsTargetEye(projEyeW, projEyeH)) {
                     LogMessage(LogLevel::Info, "VRS12: OpenXR target eye " + std::to_string(projEyeW) + "x" + std::to_string(projEyeH) + " (from projection layer)");
                 }
                 if (projEyeW != g_vrsTargetEyeW || projEyeH != g_vrsTargetEyeH || ffr12Enabled != g_vrsLastEnabled || dbg12 != g_vrsLastDebugMode) {
@@ -1582,7 +1613,8 @@ XrResult XRAPI_CALL Impl_xrEndFrame(XrSession session, const XrFrameEndInfo* fra
             const bool ffrEnabled = !IsOpenCompositeActive() && !IsCurrentProcessVrsAutoExcluded() && (g_cfg.ffr.openxrEnabled || (g_cfg.ffr.debugMode > 0));
             const int dbgMode = g_cfg.ffr.debugMode;
 
-            if (projEyeW != g_vrsTargetEyeW || projEyeH != g_vrsTargetEyeH) {
+            if ((projEyeW != g_vrsTargetEyeW || projEyeH != g_vrsTargetEyeH) &&
+                ShouldLogVrsTargetEye(projEyeW, projEyeH)) {
                 LogMessage(LogLevel::Info, "VRS: OpenXR target eye " + std::to_string(projEyeW) + "x" + std::to_string(projEyeH) + " (from projection layer)");
             }
 

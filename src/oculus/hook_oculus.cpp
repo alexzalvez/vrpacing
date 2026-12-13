@@ -125,6 +125,15 @@ struct OculusSessionContext {
     int lastInputHeight[ovrEye_Count] = { 0, 0 };
     int lastInputFormat[ovrEye_Count] = { 0, 0 };
     OculusOutputSwapchain outputChains[ovrEye_Count];
+    struct LoggedSwapchainDesc {
+        int eye;
+        int inW;
+        int inH;
+        int format;
+        int outW;
+        int outH;
+    };
+    std::vector<LoggedSwapchainDesc> loggedSwapchains;
 };
 
 std::unique_ptr<OculusSessionContext> g_oculusCtx;
@@ -262,6 +271,36 @@ void CleanupOutputChains(OculusSessionContext& ctx) {
         ctx.lastInputFormat[eye] = 0;
     }
     g_upscaler.ClearCache();
+}
+
+bool IsOculusDebugLoggingEnabled() {
+    const std::string& lvl = g_cfg.logging.level;
+    return (lvl == "debug" || lvl == "DEBUG" || lvl == "Debug");
+}
+
+bool HasLoggedSwapchainInput(const OculusSessionContext& ctx, int eye, int inW, int inH, int format) {
+    for (const auto& entry : ctx.loggedSwapchains) {
+        if (entry.eye == eye && entry.inW == inW && entry.inH == inH && entry.format == format) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ShouldLogSwapchainCreated(OculusSessionContext& ctx, int eye, int inW, int inH, int format, int outW, int outH) {
+    if (IsOculusDebugLoggingEnabled()) {
+        return true;
+    }
+    for (const auto& entry : ctx.loggedSwapchains) {
+        if (entry.eye == eye && entry.inW == inW && entry.inH == inH &&
+            entry.format == format && entry.outW == outW && entry.outH == outH) {
+            return false;
+        }
+    }
+    if (ctx.loggedSwapchains.size() < 64) {
+        ctx.loggedSwapchains.push_back({ eye, inW, inH, format, outW, outH });
+    }
+    return true;
 }
 
 bool EnsureOutputChains(ovrSession session, ovrTextureSwapChain leftInput, ovrTextureSwapChain rightInput) {
@@ -408,10 +447,12 @@ bool EnsureOutputChains(ovrSession session, ovrTextureSwapChain leftInput, ovrTe
             ctx.outputChains[eye].textures.push_back(tex);
         }
 
-        LogMessage(LogLevel::Info, "Oculus Output Swapchain [eye " + std::to_string(eye) + "] created: " +
-                   std::to_string(desc.Width) + "x" + std::to_string(desc.Height) +
-                   " (FMT=" + std::to_string(desc.Format) + ") -> " +
-                   std::to_string(outW) + "x" + std::to_string(outH));
+        if (ShouldLogSwapchainCreated(ctx, eye, desc.Width, desc.Height, static_cast<int>(desc.Format), outW, outH)) {
+            LogMessage(LogLevel::Info, "Oculus Output Swapchain [eye " + std::to_string(eye) + "] created: " +
+                       std::to_string(desc.Width) + "x" + std::to_string(desc.Height) +
+                       " (FMT=" + std::to_string(desc.Format) + ") -> " +
+                       std::to_string(outW) + "x" + std::to_string(outH));
+        }
     }
 
     return true;
@@ -431,11 +472,14 @@ void ProcessAndUpscaleLayer(ovrSession session,
                 (curDesc.Width != g_oculusCtx->lastInputWidth[0] ||
                  curDesc.Height != g_oculusCtx->lastInputHeight[0] ||
                  static_cast<int>(curDesc.Format) != g_oculusCtx->lastInputFormat[0])) {
-                LogMessage(LogLevel::Info, "Oculus Hook: Swapchain resolution/format changed (" +
-                           std::to_string(g_oculusCtx->lastInputWidth[0]) + "x" + std::to_string(g_oculusCtx->lastInputHeight[0]) +
-                           " FMT=" + std::to_string(g_oculusCtx->lastInputFormat[0]) +
-                           " -> " + std::to_string(curDesc.Width) + "x" + std::to_string(curDesc.Height) +
-                           " FMT=" + std::to_string(curDesc.Format) + "). Recreating output...");
+                if (IsOculusDebugLoggingEnabled() ||
+                    !HasLoggedSwapchainInput(*g_oculusCtx, 0, curDesc.Width, curDesc.Height, static_cast<int>(curDesc.Format))) {
+                    LogMessage(LogLevel::Info, "Oculus Hook: Swapchain resolution/format changed (" +
+                               std::to_string(g_oculusCtx->lastInputWidth[0]) + "x" + std::to_string(g_oculusCtx->lastInputHeight[0]) +
+                               " FMT=" + std::to_string(g_oculusCtx->lastInputFormat[0]) +
+                               " -> " + std::to_string(curDesc.Width) + "x" + std::to_string(curDesc.Height) +
+                               " FMT=" + std::to_string(curDesc.Format) + "). Recreating output...");
+                }
                 CleanupOutputChains(*g_oculusCtx);
             }
         }

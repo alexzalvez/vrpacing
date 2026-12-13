@@ -774,12 +774,14 @@ bool VrsFoveatedD3D12::AllocateAndUploadVrsTextureLocked(uint32_t eyeW, uint32_t
     builtEyeH_ = eyeH;
     builtMode_ = mode;
 
-    LogMessage(LogLevel::Info, "VRS12: Pattern textures ready (singleTiles=" + std::to_string(tilesW) + "x" +
-               std::to_string(tilesH) + " cap=" + std::to_string(capW) + "x" + std::to_string(capH) +
-               " dwTiles=" + std::to_string(tilesDwW) + "x" + std::to_string(tilesDwH) +
-               " dwCap=" + std::to_string(capDwW) + "x" + std::to_string(capDwH) +
-               " eye=" + std::to_string(eyeW) + "x" + std::to_string(eyeH) +
-               " mode=" + std::to_string(mode) + ").");
+    if (needNewAllocation || debugLogging_.load(std::memory_order_relaxed)) {
+        LogMessage(LogLevel::Info, "VRS12: Pattern textures ready (singleTiles=" + std::to_string(tilesW) + "x" +
+                   std::to_string(tilesH) + " cap=" + std::to_string(capW) + "x" + std::to_string(capH) +
+                   " dwTiles=" + std::to_string(tilesDwW) + "x" + std::to_string(tilesDwH) +
+                   " dwCap=" + std::to_string(capDwW) + "x" + std::to_string(capDwH) +
+                   " eye=" + std::to_string(eyeW) + "x" + std::to_string(eyeH) +
+                   " mode=" + std::to_string(mode) + ").");
+    }
     return true;
 }
 
