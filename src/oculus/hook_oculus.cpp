@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -61,6 +62,8 @@ struct ovrFovStencilMeshBuffer_Local {
 using ovrGetFovStencilFn = ovrResult(__cdecl*)(ovrSession, const ovrFovStencilDesc_Local*, ovrFovStencilMeshBuffer_Local*);
 
 using ovrInitializeFn = ovrResult(__cdecl*)(const ovrInitParams*);
+using ovrDestroyFn = void(__cdecl*)(ovrSession);
+using ovrShutdownFn = void(__cdecl*)();
 using ovrSubmitFrameFn = ovrResult(__cdecl*)(ovrSession, long long, const ovrViewScaleDesc*, ovrLayerHeader const* const*, unsigned int);
 using ovrWaitToBeginFrameFn = ovrResult(__cdecl*)(ovrSession, long long);
 using ovrGetFovTextureSizeFn = ovrSizei(__cdecl*)(ovrSession, ovrEyeType, ovrFovPort, float);
@@ -75,6 +78,8 @@ using ovrCommitTextureSwapChainFn = ovrResult(__cdecl*)(ovrSession, ovrTextureSw
 using ovrDestroyTextureSwapChainFn = void(__cdecl*)(ovrSession, ovrTextureSwapChain);
 
 ovrInitializeFn g_origInitialize = nullptr;
+ovrDestroyFn g_origDestroy = nullptr;
+ovrShutdownFn g_origShutdown = nullptr;
 ovrSubmitFrameFn g_origSubmit = nullptr;
 ovrSubmitFrameFn g_origSubmit2 = nullptr;
 ovrSubmitFrameFn g_origEndFrame = nullptr;
@@ -93,7 +98,11 @@ ovrDestroyTextureSwapChainFn g_ovrDestroyTextureSwapChain = nullptr;
 
 uint32_t g_oculusVersion = 0;
 std::atomic<bool> g_waitToBeginCalled{ false };
+std::atomic<bool> g_waitDiagLogged{ false };
+std::atomic<bool> g_submitDiagLogged{ false };
+std::atomic<bool> g_realVrVrsExcludedLogged{ false };
 std::atomic<int> g_fovStencilLogCount{ 0 };
+std::mutex g_oculusStateMutex;
 FrameLimiterWin g_limiter;
 HzTracker g_hzTracker;
 RuntimeConfig g_cfg;
@@ -251,6 +260,11 @@ bool IsLegacyOculusLayer(const ovrLayerHeader* header) {
     return false;
 }
 
+bool IsLukeRossRealVrActive() {
+    return (GetModuleHandleW(L"RealVR64.dll") != nullptr ||
+            GetModuleHandleW(L"RealVR32.dll") != nullptr);
+}
+
 void CleanupOutputChains(OculusSessionContext& ctx) {
     if (ctx.outputChains[1].chain == ctx.outputChains[0].chain) {
         ctx.outputChains[1].chain = nullptr;
@@ -271,6 +285,36 @@ void CleanupOutputChains(OculusSessionContext& ctx) {
         ctx.lastInputFormat[eye] = 0;
     }
     g_upscaler.ClearCache();
+}
+
+void CleanupOculusSessionStateLocked(ovrSession targetSession, bool resetGlobalFlags, const char* reason) {
+    if (g_oculusCtx && (targetSession == nullptr || g_oculusCtx->session == targetSession)) {
+        if (g_oculusCtx->context && !IsLukeRossRealVrActive()) {
+            VrsFoveatedD3D11::Instance().DisableVRS(g_oculusCtx->context.Get(), true);
+        }
+        CleanupOutputChains(*g_oculusCtx);
+        g_oculusCtx.reset();
+    }
+
+    VrsFoveatedD3D11::Instance().Shutdown(reason);
+    g_waitToBeginCalled.store(false, std::memory_order_relaxed);
+    g_waitDiagLogged.store(false, std::memory_order_relaxed);
+    g_submitDiagLogged.store(false, std::memory_order_relaxed);
+    g_realVrVrsExcludedLogged.store(false, std::memory_order_relaxed);
+    g_fovStencilLogCount.store(0, std::memory_order_relaxed);
+    g_hzTracker.Reset();
+    g_limiter.ResetPhase();
+    g_lastInW = 0;
+    g_lastInH = 0;
+    g_lastOutW = 0;
+    g_lastOutH = 0;
+    g_lastFormat = 0;
+    g_upscaleStatus = 0;
+    g_lastHResult = 0;
+
+    if (resetGlobalFlags) {
+        g_oculusVersion = 0;
+    }
 }
 
 bool IsOculusDebugLoggingEnabled() {
@@ -304,6 +348,11 @@ bool ShouldLogSwapchainCreated(OculusSessionContext& ctx, int eye, int inW, int 
 }
 
 bool EnsureOutputChains(ovrSession session, ovrTextureSwapChain leftInput, ovrTextureSwapChain rightInput) {
+    if (!session || !leftInput || !g_ovrGetTextureSwapChainDesc ||
+        !g_ovrCreateTextureSwapChainDX || !g_ovrGetTextureSwapChainLength || !g_ovrGetTextureSwapChainCurrentIndex) {
+        return false;
+    }
+
     if (!g_oculusCtx || g_oculusCtx->session != session) {
         if (g_oculusCtx) {
             CleanupOutputChains(*g_oculusCtx);
@@ -357,6 +406,9 @@ bool EnsureOutputChains(ovrSession session, ovrTextureSwapChain leftInput, ovrTe
             g_upscaleStatus = -1;
             g_lastHResult = descRes;
             LogMessage(LogLevel::Error, "Oculus Hook: ovr_GetTextureSwapChainDesc failed. Res=" + std::to_string(descRes));
+            return false;
+        }
+        if (desc.Type != ovrTexture_2D || desc.Width <= 0 || desc.Height <= 0) {
             return false;
         }
 
@@ -465,6 +517,16 @@ void ProcessAndUpscaleLayer(ovrSession session,
                             const ovrFovPort inFov[ovrEye_Count],
                             ovrTextureSwapChain outColor[ovrEye_Count],
                             ovrRecti outViewport[ovrEye_Count]) {
+    if (!inLeft || !inViewport || inViewport[0].Size.w <= 0 || inViewport[0].Size.h <= 0) {
+        outColor[0] = inLeft;
+        outColor[1] = inRight;
+        if (inViewport) {
+            outViewport[0] = inViewport[0];
+            outViewport[1] = inViewport[1];
+        }
+        return;
+    }
+
     if (inLeft && g_oculusCtx && g_ovrGetTextureSwapChainDesc) {
         ovrTextureSwapChainDesc curDesc{};
         if (g_ovrGetTextureSwapChainDesc(session, inLeft, &curDesc) >= 0) {
@@ -520,7 +582,13 @@ void ProcessAndUpscaleLayer(ovrSession session,
     }
 
     ovrTextureSwapChainDesc inDesc0{};
-    g_ovrGetTextureSwapChainDesc(session, inLeft, &inDesc0);
+    if (g_ovrGetTextureSwapChainDesc(session, inLeft, &inDesc0) < 0) {
+        outColor[0] = inLeft;
+        outColor[1] = inRight;
+        outViewport[0] = inViewport[0];
+        outViewport[1] = inViewport[1];
+        return;
+    }
 
     VrsTextureMode vrsMode = VrsTextureMode::SingleEye;
     if (inDesc0.ArraySize >= 2) {
@@ -531,9 +599,13 @@ void ProcessAndUpscaleLayer(ovrSession session,
 
     const uint32_t eyeW = static_cast<uint32_t>(inViewport[0].Size.w);
     const uint32_t eyeH = static_cast<uint32_t>(inViewport[0].Size.h);
-    const bool vrsActive = g_cfg.ffr.enabled && !IsOpenXrLayerSessionActive();
+    const bool realVrActive = IsLukeRossRealVrActive();
+    if (realVrActive && !g_realVrVrsExcludedLogged.exchange(true, std::memory_order_relaxed)) {
+        LogMessage(LogLevel::Info, "Oculus Hook: RealVR64.dll detected (Luke Ross interop). D3D11 VRS auto-excluded; NIS, SMAA and Pacing remain active.");
+    }
+    const bool vrsActive = g_cfg.ffr.enabled && !IsOpenXrLayerSessionActive() && !realVrActive;
 
-    if (ctx.device && ctx.context) {
+    if (ctx.device && ctx.context && !realVrActive) {
         VrsFoveatedD3D11::Instance().UpdateTarget(
             ctx.device.Get(),
             ctx.context.Get(),
@@ -559,9 +631,32 @@ void ProcessAndUpscaleLayer(ovrSession session,
         ctx.context->OMSetRenderTargets(1, nullRTV, nullptr);
     }
 
+    const bool hasRightVp = (inViewport[1].Size.w > 0 && inViewport[1].Size.h > 0);
+    const bool identicalMonoRect = singleTexture && (inDesc0.ArraySize <= 1) && hasRightVp &&
+        inViewport[0].Pos.x == inViewport[1].Pos.x &&
+        inViewport[0].Pos.y == inViewport[1].Pos.y &&
+        inViewport[0].Size.w == inViewport[1].Size.w &&
+        inViewport[0].Size.h == inViewport[1].Size.h;
+
     for (int eye = 0; eye < ovrEye_Count; ++eye) {
+        if (eye == 1 && singleTexture && !hasRightVp) {
+            outColor[1] = inRight;
+            outViewport[1] = inViewport[1];
+            continue;
+        }
+        if (eye == 1 && identicalMonoRect) {
+            outColor[1] = (inRight == nullptr) ? nullptr : outColor[0];
+            outViewport[1] = outViewport[0];
+            continue;
+        }
+
         ovrTextureSwapChain curIn = (eye == 1 && singleTexture) ? inLeft : (eye == 0 ? inLeft : inRight);
-        if (!curIn) continue;
+        if (!curIn || inViewport[eye].Size.w <= 0 || inViewport[eye].Size.h <= 0 ||
+            !ctx.outputChains[eye].chain || ctx.outputChains[eye].length <= 0 || ctx.outputChains[eye].textures.empty()) {
+            outColor[eye] = (eye == 1 && inRight == nullptr) ? nullptr : curIn;
+            outViewport[eye] = inViewport[eye];
+            continue;
+        }
 
         int inLen = 0;
         g_ovrGetTextureSwapChainLength(session, curIn, &inLen);
@@ -578,22 +673,24 @@ void ProcessAndUpscaleLayer(ovrSession session,
 
         int outIdx = 0;
         g_ovrGetTextureSwapChainCurrentIndex(session, ctx.outputChains[eye].chain, &outIdx);
-        if (outIdx >= ctx.outputChains[eye].length) outIdx = 0;
+        if (outIdx < 0 || outIdx >= static_cast<int>(ctx.outputChains[eye].textures.size())) outIdx = 0;
 
         ID3D11Texture2D* outTex = ctx.outputChains[eye].textures[outIdx].Get();
         if (!outTex) continue;
 
         ovrTextureSwapChainDesc inDesc{};
-        g_ovrGetTextureSwapChainDesc(session, curIn, &inDesc);
+        if (g_ovrGetTextureSwapChainDesc(session, curIn, &inDesc) < 0) {
+            continue;
+        }
 
         const double sx = inDesc.Width ? static_cast<double>(ctx.outputChains[eye].width) / inDesc.Width : 1.0;
         const double sy = inDesc.Height ? static_cast<double>(ctx.outputChains[eye].height) / inDesc.Height : 1.0;
 
         ViewportRect srcR{};
-        srcR.x = inViewport[eye].Pos.x;
-        srcR.y = inViewport[eye].Pos.y;
-        srcR.width = inViewport[eye].Size.w;
-        srcR.height = inViewport[eye].Size.h;
+        srcR.x = static_cast<uint32_t>(inViewport[eye].Pos.x);
+        srcR.y = static_cast<uint32_t>(inViewport[eye].Pos.y);
+        srcR.width = static_cast<uint32_t>(inViewport[eye].Size.w);
+        srcR.height = static_cast<uint32_t>(inViewport[eye].Size.h);
 
         ViewportRect dstR{};
         dstR.x = static_cast<uint32_t>(std::lround(srcR.x * sx));
@@ -617,7 +714,7 @@ void ProcessAndUpscaleLayer(ovrSession session,
         desc.maxOutputPixels = g_cfg.upscaling.maxOutputPixels;
 
         if (g_upscaler.Upscale(ctx.context.Get(), inTex.Get(), outTex, desc)) {
-            outColor[eye] = ctx.outputChains[eye].chain;
+            outColor[eye] = (eye == 1 && inRight == nullptr) ? nullptr : ctx.outputChains[eye].chain;
             outViewport[eye].Pos.x = static_cast<int>(dstR.x);
             outViewport[eye].Pos.y = static_cast<int>(dstR.y);
             outViewport[eye].Size.w = static_cast<int>(dstR.width);
@@ -625,7 +722,7 @@ void ProcessAndUpscaleLayer(ovrSession session,
             anySuccess = true;
         } else {
             g_upscaleStatus = -3;
-            outColor[eye] = curIn;
+            outColor[eye] = (eye == 1 && inRight == nullptr) ? nullptr : curIn;
             outViewport[eye] = inViewport[eye];
         }
     }
@@ -636,6 +733,11 @@ void ProcessAndUpscaleLayer(ovrSession session,
         if (!singleTexture && ctx.outputChains[1].chain && ctx.outputChains[1].chain != ctx.outputChains[0].chain) {
             g_ovrCommitTextureSwapChain(session, ctx.outputChains[1].chain);
         }
+    } else {
+        outColor[0] = inLeft;
+        outColor[1] = inRight;
+        outViewport[0] = inViewport[0];
+        outViewport[1] = inViewport[1];
     }
 }
 
@@ -645,6 +747,40 @@ ovrResult __cdecl Hooked_ovrInitialize(const ovrInitParams* params) {
         LogMessage(LogLevel::Info, "Oculus Hook: ovr_Initialize intercepted with minor version " + std::to_string(g_oculusVersion));
     }
     return g_origInitialize ? g_origInitialize(params) : 0;
+}
+
+void __cdecl Hooked_ovrDestroy(ovrSession session) {
+    {
+        std::lock_guard<std::mutex> lock(g_oculusStateMutex);
+        if (g_oculusCtx && g_oculusCtx->session == session) {
+            LogMessage(LogLevel::Info, "Oculus Hook: ovr_Destroy intercepted; cleaning up session swapchains and upscaler state.");
+            CleanupOculusSessionStateLocked(session, false, "ovr_Destroy");
+        } else {
+            g_waitToBeginCalled.store(false, std::memory_order_relaxed);
+            g_waitDiagLogged.store(false, std::memory_order_relaxed);
+            g_submitDiagLogged.store(false, std::memory_order_relaxed);
+            g_hzTracker.Reset();
+            g_limiter.ResetPhase();
+        }
+    }
+    if (g_origDestroy) {
+        g_origDestroy(session);
+    }
+}
+
+void __cdecl Hooked_ovrShutdown() {
+    {
+        std::lock_guard<std::mutex> lock(g_oculusStateMutex);
+        if (g_oculusCtx) {
+            LogMessage(LogLevel::Info, "Oculus Hook: ovr_Shutdown intercepted; releasing remaining session resources.");
+        } else {
+            LogMessage(LogLevel::Info, "Oculus Hook: ovr_Shutdown intercepted.");
+        }
+        CleanupOculusSessionStateLocked(nullptr, true, "ovr_Shutdown");
+    }
+    if (g_origShutdown) {
+        g_origShutdown();
+    }
 }
 
 ovrResult __cdecl Hooked_ovrWaitToBeginFrame(ovrSession session, long long frameIndex) {
@@ -657,14 +793,20 @@ ovrResult __cdecl Hooked_ovrWaitToBeginFrame(ovrSession session, long long frame
     g_waitToBeginCalled.store(true, std::memory_order_relaxed);
     EnsureInit();
     g_shm.SyncConfig(g_cfg);
-    VrsFoveatedD3D11::Instance().EndFrame();
+    if (!IsLukeRossRealVrActive()) {
+        VrsFoveatedD3D11::Instance().EndFrame();
+    }
 
+    double sampledDtMs = 0.0;
+    double sampledHz = 0.0;
     if (g_ovrGetPredictedDisplayTime) {
         const double t0 = g_ovrGetPredictedDisplayTime(session, frameIndex);
         const double t1 = g_ovrGetPredictedDisplayTime(session, frameIndex + 1);
         const double dt = t1 - t0;
         if (dt > 0.004 && dt < 0.025) {
-            g_hzTracker.PushHz(std::round(1.0 / dt));
+            sampledDtMs = dt * 1000.0;
+            sampledHz = std::round(1.0 / dt);
+            g_hzTracker.PushHz(sampledHz);
         }
     }
 
@@ -686,7 +828,7 @@ ovrResult __cdecl Hooked_ovrWaitToBeginFrame(ovrSession session, long long frame
         }
     };
     auto finishTelemetry = [&]() {
-        const int32_t vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
+        const int32_t vrsStatus = IsLukeRossRealVrActive() ? 0 : VrsFoveatedD3D11::Instance().GetVrsStatus();
         g_shm.UpdateSessionTelemetry(L"LibOVR", hz, targetFps,
                                      hz, 0u, vrsStatus, 0,
                                      g_lastInW, g_lastInH, g_lastOutW, g_lastOutH,
@@ -694,6 +836,15 @@ ovrResult __cdecl Hooked_ovrWaitToBeginFrame(ovrSession session, long long frame
     };
 
     preparePacing();
+
+    if (!g_waitDiagLogged.exchange(true, std::memory_order_relaxed)) {
+        char buf[256]{};
+        std::snprintf(buf, sizeof(buf),
+                      "Oculus [Pacing] WaitToBeginFrame active (dtMs=%.2f, sampledHz=%.1f, resolvedHz=%.1f, targetFps=%.2f).",
+                      sampledDtMs, sampledHz, hz, targetFps);
+        LogMessage(LogLevel::Info, buf);
+    }
+
     ovrResult res = g_origWaitToBeginFrame(session, frameIndex);
     finishTelemetry();
     return res;
@@ -703,7 +854,8 @@ ovrSizei __cdecl Hooked_ovrGetFovTextureSize(ovrSession session, ovrEyeType eye,
     return g_origGetFovTextureSize ? g_origGetFovTextureSize(session, eye, fov, pixelsPerDisplayPixel) : ovrSizei{ 0, 0 };
 }
 
-ovrResult SubmitFrameInternal(ovrSubmitFrameFn origFn,
+ovrResult SubmitFrameInternal(const char* entryName,
+                              ovrSubmitFrameFn origFn,
                               ovrSession session,
                               long long frameIndex,
                               const ovrViewScaleDesc* viewScaleDesc,
@@ -724,8 +876,9 @@ ovrResult SubmitFrameInternal(ovrSubmitFrameFn origFn,
     EnsureInit();
     g_shm.SyncConfig(g_cfg);
 
+    const bool realVrActive = IsLukeRossRealVrActive();
     if (!g_waitToBeginCalled.load(std::memory_order_relaxed)) {
-        if (!IsOpenXrLayerSessionActive()) {
+        if (!IsOpenXrLayerSessionActive() && !realVrActive) {
             VrsFoveatedD3D11::Instance().EndFrame();
         }
         if (g_ovrGetPredictedDisplayTime) {
@@ -736,6 +889,74 @@ ovrResult SubmitFrameInternal(ovrSubmitFrameFn origFn,
                 g_hzTracker.PushHz(std::round(1.0 / dt));
             }
         }
+    }
+
+    if (!g_submitDiagLogged.exchange(true, std::memory_order_relaxed)) {
+        int layerType = -1;
+        bool isLegacy = false;
+        int hasRightTex = 0;
+        int sameTex = 0;
+        int fmt = 0;
+        ovrRecti vp0{};
+        ovrRecti vp1{};
+
+        if (layerPtrList && layerCount > 0) {
+            for (unsigned int i = 0; i < layerCount; ++i) {
+                const auto* hdr = layerPtrList[i];
+                if (!hdr) continue;
+                if (layerType == -1) {
+                    layerType = static_cast<int>(hdr->Type);
+                }
+                if (hdr->Type == ovrLayerType_EyeFov || hdr->Type == ovrLayerType_EyeFovDepth) {
+                    layerType = static_cast<int>(hdr->Type);
+                    isLegacy = IsLegacyOculusLayer(hdr);
+                    ovrTextureSwapChain c0 = nullptr;
+                    ovrTextureSwapChain c1 = nullptr;
+                    if (isLegacy) {
+                        const auto* el = reinterpret_cast<const ovrOldLayerEyeFov*>(hdr);
+                        c0 = el->ColorTexture[0];
+                        c1 = el->ColorTexture[1];
+                        vp0 = el->Viewport[0];
+                        vp1 = el->Viewport[1];
+                    } else {
+                        const auto* el = reinterpret_cast<const ovrLayerEyeFov*>(hdr);
+                        c0 = el->ColorTexture[0];
+                        c1 = el->ColorTexture[1];
+                        vp0 = el->Viewport[0];
+                        vp1 = el->Viewport[1];
+                    }
+                    hasRightTex = (c1 != nullptr) ? 1 : 0;
+                    sameTex = (c0 != nullptr && c1 == c0) ? 1 : 0;
+                    if (c0 && g_ovrGetTextureSwapChainDesc) {
+                        ovrTextureSwapChainDesc d{};
+                        if (g_ovrGetTextureSwapChainDesc(session, c0, &d) >= 0) {
+                            fmt = static_cast<int>(d.Format);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        const double diagHz = (g_cfg.pacing.hzOverride > 0.0)
+            ? g_cfg.pacing.hzOverride
+            : g_hzTracker.GetEffectiveHz().value_or(90.0);
+        char diagBuf[384]{};
+        std::snprintf(diagBuf, sizeof(diagBuf),
+                      "Oculus [%s] First frame: waitToBegin=%d layers=%u layerType=%d legacy=%d hasRightTex=%d sameTex=%d fmt=%d vp0=[%d,%d,%d,%d] vp1=[%d,%d,%d,%d] hz=%.1f scale=%.2f",
+                      entryName ? entryName : "Submit",
+                      g_waitToBeginCalled.load(std::memory_order_relaxed) ? 1 : 0,
+                      layerCount,
+                      layerType,
+                      isLegacy ? 1 : 0,
+                      hasRightTex,
+                      sameTex,
+                      fmt,
+                      vp0.Pos.x, vp0.Pos.y, vp0.Size.w, vp0.Size.h,
+                      vp1.Pos.x, vp1.Pos.y, vp1.Size.w, vp1.Size.h,
+                      diagHz,
+                      g_cfg.upscaling.scale);
+        LogMessage(LogLevel::Info, diagBuf);
     }
 
     auto runFallbackWaitAndTelemetry = [&](auto callOrig) -> ovrResult {
@@ -754,7 +975,7 @@ ovrResult SubmitFrameInternal(ovrSubmitFrameFn origFn,
             g_limiter.ResetPhase();
         }
         ovrResult res = callOrig();
-        const int32_t vrsStatus = VrsFoveatedD3D11::Instance().GetVrsStatus();
+        const int32_t vrsStatus = IsLukeRossRealVrActive() ? 0 : VrsFoveatedD3D11::Instance().GetVrsStatus();
         g_shm.UpdateSessionTelemetry(L"LibOVR (VDXR)", hz, targetFps,
                                      hz, 0u, vrsStatus, 0,
                                      g_lastInW, g_lastInH, g_lastOutW, g_lastOutH,
@@ -763,20 +984,13 @@ ovrResult SubmitFrameInternal(ovrSubmitFrameFn origFn,
     };
 
     const bool doUpscale = g_cfg.upscaling.enabled && (g_cfg.upscaling.scale > 1.0f);
-    const bool doVrs = g_cfg.ffr.enabled && !IsOpenXrLayerSessionActive();
+    const bool doVrs = g_cfg.ffr.enabled && !IsOpenXrLayerSessionActive() && !realVrActive;
     if (!layerPtrList || layerCount == 0 || (!doUpscale && !doVrs)) {
         ovrResult res = (!IsOpenXrLayerSessionActive() && !g_waitToBeginCalled.load(std::memory_order_relaxed))
             ? runFallbackWaitAndTelemetry([&]() { return origFn(session, frameIndex, viewScaleDesc, layerPtrList, layerCount); })
             : origFn(session, frameIndex, viewScaleDesc, layerPtrList, layerCount);
         inOculusSubmit = false;
         return res;
-    }
-
-    static std::atomic<bool> s_submitLogged{ false };
-    if (!s_submitLogged.exchange(true)) {
-        LogMessage(LogLevel::Info, "Oculus [SubmitFrame] First frame: layerCount=" + std::to_string(layerCount) +
-                   " Layer0 Type=" + std::to_string(layerPtrList[0] ? layerPtrList[0]->Type : -1) +
-                   " Scale=" + std::to_string(g_cfg.upscaling.scale));
     }
 
     std::vector<const ovrLayerHeader*> modifiedLayers(layerPtrList, layerPtrList + layerCount);
@@ -787,78 +1001,81 @@ ovrResult SubmitFrameInternal(ovrSubmitFrameFn origFn,
     ovrOldLayerEyeFov oldEyeFovCopy{};
     ovrOldLayerEyeFovDepth oldDepthCopy{};
 
-    for (unsigned int i = 0; i < layerCount; ++i) {
-        const auto* header = layerPtrList[i];
-        if (!header) continue;
+    {
+        std::lock_guard<std::mutex> lock(g_oculusStateMutex);
+        for (unsigned int i = 0; i < layerCount; ++i) {
+            const auto* header = layerPtrList[i];
+            if (!header) continue;
 
-        const bool isLegacy = IsLegacyOculusLayer(header);
+            const bool isLegacy = IsLegacyOculusLayer(header);
 
-        if (header->Type == ovrLayerType_EyeFov) {
-            if (isLegacy) {
-                const auto* eyeLayer = reinterpret_cast<const ovrOldLayerEyeFov*>(header);
-                oldEyeFovCopy = *eyeLayer;
+            if (header->Type == ovrLayerType_EyeFov) {
+                if (isLegacy) {
+                    const auto* eyeLayer = reinterpret_cast<const ovrOldLayerEyeFov*>(header);
+                    oldEyeFovCopy = *eyeLayer;
 
-                ProcessAndUpscaleLayer(
-                    session,
-                    eyeLayer->ColorTexture[0],
-                    eyeLayer->ColorTexture[1],
-                    eyeLayer->Viewport,
-                    eyeLayer->Fov,
-                    oldEyeFovCopy.ColorTexture,
-                    oldEyeFovCopy.Viewport
-                );
+                    ProcessAndUpscaleLayer(
+                        session,
+                        eyeLayer->ColorTexture[0],
+                        eyeLayer->ColorTexture[1],
+                        eyeLayer->Viewport,
+                        eyeLayer->Fov,
+                        oldEyeFovCopy.ColorTexture,
+                        oldEyeFovCopy.Viewport
+                    );
 
-                modifiedLayers[i] = reinterpret_cast<const ovrLayerHeader*>(&oldEyeFovCopy.Header);
-            } else {
-                const auto* eyeLayer = reinterpret_cast<const ovrLayerEyeFov*>(header);
-                eyeFovCopy = *eyeLayer;
+                    modifiedLayers[i] = reinterpret_cast<const ovrLayerHeader*>(&oldEyeFovCopy.Header);
+                } else {
+                    const auto* eyeLayer = reinterpret_cast<const ovrLayerEyeFov*>(header);
+                    eyeFovCopy = *eyeLayer;
 
-                ProcessAndUpscaleLayer(
-                    session,
-                    eyeLayer->ColorTexture[0],
-                    eyeLayer->ColorTexture[1],
-                    eyeLayer->Viewport,
-                    eyeLayer->Fov,
-                    eyeFovCopy.ColorTexture,
-                    eyeFovCopy.Viewport
-                );
+                    ProcessAndUpscaleLayer(
+                        session,
+                        eyeLayer->ColorTexture[0],
+                        eyeLayer->ColorTexture[1],
+                        eyeLayer->Viewport,
+                        eyeLayer->Fov,
+                        eyeFovCopy.ColorTexture,
+                        eyeFovCopy.Viewport
+                    );
 
-                modifiedLayers[i] = &eyeFovCopy.Header;
+                    modifiedLayers[i] = &eyeFovCopy.Header;
+                }
+                break;
+            } else if (header->Type == ovrLayerType_EyeFovDepth) {
+                if (isLegacy) {
+                    const auto* depthLayer = reinterpret_cast<const ovrOldLayerEyeFovDepth*>(header);
+                    oldDepthCopy = *depthLayer;
+
+                    ProcessAndUpscaleLayer(
+                        session,
+                        depthLayer->ColorTexture[0],
+                        depthLayer->ColorTexture[1],
+                        depthLayer->Viewport,
+                        depthLayer->Fov,
+                        oldDepthCopy.ColorTexture,
+                        oldDepthCopy.Viewport
+                    );
+
+                    modifiedLayers[i] = reinterpret_cast<const ovrLayerHeader*>(&oldDepthCopy.Header);
+                } else {
+                    const auto* depthLayer = reinterpret_cast<const ovrLayerEyeFovDepth*>(header);
+                    depthLayerCopy = *depthLayer;
+
+                    ProcessAndUpscaleLayer(
+                        session,
+                        depthLayer->ColorTexture[0],
+                        depthLayer->ColorTexture[1],
+                        depthLayer->Viewport,
+                        depthLayer->Fov,
+                        depthLayerCopy.ColorTexture,
+                        depthLayerCopy.Viewport
+                    );
+
+                    modifiedLayers[i] = &depthLayerCopy.Header;
+                }
+                break;
             }
-            break;
-        } else if (header->Type == ovrLayerType_EyeFovDepth) {
-            if (isLegacy) {
-                const auto* depthLayer = reinterpret_cast<const ovrOldLayerEyeFovDepth*>(header);
-                oldDepthCopy = *depthLayer;
-
-                ProcessAndUpscaleLayer(
-                    session,
-                    depthLayer->ColorTexture[0],
-                    depthLayer->ColorTexture[1],
-                    depthLayer->Viewport,
-                    depthLayer->Fov,
-                    oldDepthCopy.ColorTexture,
-                    oldDepthCopy.Viewport
-                );
-
-                modifiedLayers[i] = reinterpret_cast<const ovrLayerHeader*>(&oldDepthCopy.Header);
-            } else {
-                const auto* depthLayer = reinterpret_cast<const ovrLayerEyeFovDepth*>(header);
-                depthLayerCopy = *depthLayer;
-
-                ProcessAndUpscaleLayer(
-                    session,
-                    depthLayer->ColorTexture[0],
-                    depthLayer->ColorTexture[1],
-                    depthLayer->Viewport,
-                    depthLayer->Fov,
-                    depthLayerCopy.ColorTexture,
-                    depthLayerCopy.Viewport
-                );
-
-                modifiedLayers[i] = &depthLayerCopy.Header;
-            }
-            break;
         }
     }
 
@@ -876,7 +1093,7 @@ ovrResult __cdecl Hooked_ovrSubmitFrame(ovrSession session,
                                        const ovrViewScaleDesc* viewScaleDesc,
                                        ovrLayerHeader const* const* layerPtrList,
                                        unsigned int layerCount) {
-    return SubmitFrameInternal(g_origSubmit, session, frameIndex, viewScaleDesc, layerPtrList, layerCount);
+    return SubmitFrameInternal("SubmitFrame", g_origSubmit, session, frameIndex, viewScaleDesc, layerPtrList, layerCount);
 }
 
 ovrResult __cdecl Hooked_ovrSubmitFrame2(ovrSession session,
@@ -884,7 +1101,7 @@ ovrResult __cdecl Hooked_ovrSubmitFrame2(ovrSession session,
                                         const ovrViewScaleDesc* viewScaleDesc,
                                         ovrLayerHeader const* const* layerPtrList,
                                         unsigned int layerCount) {
-    return SubmitFrameInternal(g_origSubmit2 ? g_origSubmit2 : g_origSubmit, session, frameIndex, viewScaleDesc, layerPtrList, layerCount);
+    return SubmitFrameInternal("SubmitFrame2", g_origSubmit2 ? g_origSubmit2 : g_origSubmit, session, frameIndex, viewScaleDesc, layerPtrList, layerCount);
 }
 
 ovrResult __cdecl Hooked_ovrEndFrame(ovrSession session,
@@ -892,7 +1109,8 @@ ovrResult __cdecl Hooked_ovrEndFrame(ovrSession session,
                                      const ovrViewScaleDesc* viewScaleDesc,
                                      ovrLayerHeader const* const* layerPtrList,
                                      unsigned int layerCount) {
-    return SubmitFrameInternal(g_origEndFrame ? g_origEndFrame : (g_origSubmit ? g_origSubmit : g_origSubmit2),
+    return SubmitFrameInternal("EndFrame",
+                               g_origEndFrame ? g_origEndFrame : (g_origSubmit ? g_origSubmit : g_origSubmit2),
                                session, frameIndex, viewScaleDesc, layerPtrList, layerCount);
 }
 
@@ -900,6 +1118,7 @@ ovrResult __cdecl Hooked_ovrEndFrame(ovrSession session,
 
 bool InstallOculusHooks() {
     HMODULE mod = nullptr;
+    const wchar_t* matchedDllName = nullptr;
     const wchar_t* dllNames[] = {
 #ifdef _WIN64
         L"LibOVRRT64_1.dll",
@@ -914,7 +1133,10 @@ bool InstallOculusHooks() {
 
     for (const auto* name : dllNames) {
         mod = GetModuleHandleW(name);
-        if (mod) break;
+        if (mod) {
+            matchedDllName = name;
+            break;
+        }
     }
 
     if (!mod) {
@@ -928,6 +1150,13 @@ bool InstallOculusHooks() {
     static bool s_installSucceeded = false;
     if (s_installed) {
         return s_installSucceeded;
+    }
+
+    // Pin the LibOVR module for process lifetime so FreeLibrary between ovr_Shutdown/ovr_Initialize
+    // cycles never unmaps MinHook trampolines or hook target addresses.
+    HMODULE hPinnedOvr = nullptr;
+    if (matchedDllName) {
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, matchedDllName, &hPinnedOvr);
     }
 
     InitLogging();
@@ -944,12 +1173,24 @@ bool InstallOculusHooks() {
     g_ovrGetPredictedDisplayTime = reinterpret_cast<ovrGetPredictedDisplayTimeFn>(GetProcAddress(mod, "ovr_GetPredictedDisplayTime"));
 
     auto initFn = reinterpret_cast<ovrInitializeFn>(GetProcAddress(mod, "ovr_Initialize"));
+    auto destroyFn = reinterpret_cast<ovrDestroyFn>(GetProcAddress(mod, "ovr_Destroy"));
+    auto shutdownFn = reinterpret_cast<ovrShutdownFn>(GetProcAddress(mod, "ovr_Shutdown"));
     auto submit = reinterpret_cast<ovrSubmitFrameFn>(GetProcAddress(mod, "ovr_SubmitFrame"));
     auto submit2 = reinterpret_cast<ovrSubmitFrameFn>(GetProcAddress(mod, "ovr_SubmitFrame2"));
     auto endFrame = reinterpret_cast<ovrSubmitFrameFn>(GetProcAddress(mod, "ovr_EndFrame"));
     auto waitBegin = reinterpret_cast<ovrWaitToBeginFrameFn>(GetProcAddress(mod, "ovr_WaitToBeginFrame"));
     auto getSize = reinterpret_cast<ovrGetFovTextureSizeFn>(GetProcAddress(mod, "ovr_GetFovTextureSize"));
     auto getStencil = reinterpret_cast<ovrGetFovStencilFn>(GetProcAddress(mod, "ovr_GetFovStencil"));
+
+    if (!hPinnedOvr) {
+        const void* pinAddr = submit ? reinterpret_cast<const void*>(submit)
+                                     : (submit2 ? reinterpret_cast<const void*>(submit2)
+                                                : reinterpret_cast<const void*>(endFrame));
+        if (pinAddr) {
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               reinterpret_cast<LPCWSTR>(pinAddr), &hPinnedOvr);
+        }
+    }
 
     const MH_STATUS stInit = MH_Initialize();
     if (stInit != MH_OK && stInit != MH_ERROR_ALREADY_INITIALIZED) {
@@ -968,6 +1209,8 @@ bool InstallOculusHooks() {
     };
 
     (void)enableHook(reinterpret_cast<void*>(initFn), reinterpret_cast<void*>(&Hooked_ovrInitialize), reinterpret_cast<void**>(&g_origInitialize));
+    (void)enableHook(reinterpret_cast<void*>(destroyFn), reinterpret_cast<void*>(&Hooked_ovrDestroy), reinterpret_cast<void**>(&g_origDestroy));
+    (void)enableHook(reinterpret_cast<void*>(shutdownFn), reinterpret_cast<void*>(&Hooked_ovrShutdown), reinterpret_cast<void**>(&g_origShutdown));
     const bool okSubmit = enableHook(reinterpret_cast<void*>(submit), reinterpret_cast<void*>(&Hooked_ovrSubmitFrame), reinterpret_cast<void**>(&g_origSubmit));
     const bool okSubmit2 = (submit2 && submit2 != submit)
         ? enableHook(reinterpret_cast<void*>(submit2), reinterpret_cast<void*>(&Hooked_ovrSubmitFrame2), reinterpret_cast<void**>(&g_origSubmit2))
@@ -983,7 +1226,7 @@ bool InstallOculusHooks() {
     s_installSucceeded = (okSubmit || okSubmit2 || okEndFrame);
     if (s_installSucceeded) {
         s_installed = true;
-        LogMessage(LogLevel::Info, "Oculus LibOVR hooks installed with full D3D11 NIS support (SubmitFrame, SubmitFrame2, EndFrame, GetFovStencil).");
+        LogMessage(LogLevel::Info, "Oculus LibOVR hooks installed with full D3D11 NIS support (SubmitFrame, SubmitFrame2, EndFrame, Destroy, Shutdown, GetFovStencil).");
     } else {
         LogMessage(LogLevel::Warn, "Oculus LibOVR hooks could not hook SubmitFrame/SubmitFrame2/EndFrame yet.");
     }

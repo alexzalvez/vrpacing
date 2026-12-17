@@ -29,8 +29,8 @@ enum class BackendStatus {
 // 1. Dynamic unloading (FreeLibrary) is not supported. Before installing any hook,
 //    the module is pinned in the process address space via GET_MODULE_HANDLE_EX_FLAG_PIN.
 //    If pinning fails, all hook installations are aborted and the Failed event is signaled.
-// 2. DllMain never acquires g_lifecycleMutex, never closes shared handles, and
-//    never invokes logging routines under the Windows Loader Lock.
+// 2. DllMain and LdrRegisterDllNotification callbacks never acquire g_lifecycleMutex,
+//    never allocate/log, and never invoke MinHook under the Windows Loader Lock.
 // 3. HookWatcherThread and VRPacingHook_RefreshHooks share a single serialized state (g_state).
 struct LifecycleState {
     bool loggingInitialized = false;
@@ -39,6 +39,7 @@ struct LifecycleState {
     bool loadedSignaled = false;
     bool readySignaled = false;
     bool failedSignaled = false;
+    bool oculusLateReadyLogged = false;
     BackendStatus openvrStatus = BackendStatus::NotPresent;
     int openvrFailures = 0;
     BackendStatus oculusStatus = BackendStatus::NotPresent;
@@ -46,13 +47,29 @@ struct LifecycleState {
 };
 
 constexpr int kMaxOpenVrInstallAttempts = 10;
+constexpr ULONG kLdrDllNotificationReasonLoaded = 1;
+
+using PFN_LdrDllNotification = VOID(CALLBACK*)(ULONG, const void*, PVOID);
+using PFN_LdrRegisterDllNotification = LONG(NTAPI*)(ULONG, PFN_LdrDllNotification, PVOID, PVOID*);
+using PFN_LdrUnregisterDllNotification = LONG(NTAPI*)(PVOID);
 
 std::atomic<bool> g_stopWatcher{ false };
+std::atomic<HANDLE> g_hDllNotifyEvent{ nullptr };
+std::atomic<HANDLE> g_hStopEvent{ nullptr };
 std::mutex g_lifecycleMutex;
 LifecycleState g_state{};
 HANDLE g_hLoadedEvent = nullptr;
 HANDLE g_hReadyEvent = nullptr;
 HANDLE g_hFailedEvent = nullptr;
+
+VOID CALLBACK LdrDllLoadNotifyCallback(ULONG notificationReason, const void*, PVOID) {
+    if (notificationReason == kLdrDllNotificationReasonLoaded) {
+        HANDLE ev = g_hDllNotifyEvent.load(std::memory_order_acquire);
+        if (ev) {
+            SetEvent(ev);
+        }
+    }
+}
 
 uint64_t GetCurrentProcessCreationTime() {
     FILETIME ftCreate{}, ftExit{}, ftKernel{}, ftUser{};
@@ -215,12 +232,18 @@ void AdvanceHookLifecycleLocked() {
         }
     }
 
-    if (g_state.oculusStatus == BackendStatus::ReadyVerified &&
-        !g_state.readySignaled && !g_state.failedSignaled) {
-        if (SignalNamedProcessEventLocked(L"Local\\VRPacingHookReady_", g_hReadyEvent)) {
-            g_state.readySignaled = true;
+    if (g_state.oculusStatus == BackendStatus::ReadyVerified) {
+        if (!g_state.readySignaled && !g_state.failedSignaled) {
+            if (SignalNamedProcessEventLocked(L"Local\\VRPacingHookReady_", g_hReadyEvent)) {
+                g_state.readySignaled = true;
+                g_state.oculusLateReadyLogged = true;
+                vrpacing::LogMessage(vrpacing::LogLevel::Info,
+                                     "HookLifecycle: Oculus LibOVR hooks verified READY.");
+            }
+        } else if (g_state.readySignaled && !g_state.oculusLateReadyLogged) {
+            g_state.oculusLateReadyLogged = true;
             vrpacing::LogMessage(vrpacing::LogLevel::Info,
-                                 "HookLifecycle: Oculus LibOVR hooks verified READY.");
+                                 "HookLifecycle: Oculus LibOVR hooks verified READY (late load).");
         }
     } else if (g_state.oculusStatus == BackendStatus::TerminalFailure && !hasOpenVrMod &&
                !g_state.readySignaled && !g_state.failedSignaled) {
@@ -231,9 +254,37 @@ void AdvanceHookLifecycleLocked() {
 }
 
 DWORD WINAPI HookWatcherThread(LPVOID) {
+    HANDLE dllEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (dllEvent) {
+        g_hDllNotifyEvent.store(dllEvent, std::memory_order_release);
+    }
+    if (stopEvent) {
+        g_hStopEvent.store(stopEvent, std::memory_order_release);
+    }
+
+    PVOID dllNotifyCookie = nullptr;
+    PFN_LdrUnregisterDllNotification pUnregisterDllNotify = nullptr;
+    if (dllEvent) {
+        if (HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll")) {
+            auto pRegister = reinterpret_cast<PFN_LdrRegisterDllNotification>(
+                GetProcAddress(hNtdll, "LdrRegisterDllNotification"));
+            pUnregisterDllNotify = reinterpret_cast<PFN_LdrUnregisterDllNotification>(
+                GetProcAddress(hNtdll, "LdrUnregisterDllNotification"));
+            if (pRegister) {
+                if (pRegister(0, &LdrDllLoadNotifyCallback, nullptr, &dllNotifyCookie) != 0) {
+                    dllNotifyCookie = nullptr;
+                }
+            }
+        }
+    }
+    const bool ldrRegistered = (dllNotifyCookie != nullptr);
+
     int postSettleSignalRetries = 0;
+    bool settledAllBackends = false;
     while (!g_stopWatcher.load(std::memory_order_relaxed)) {
         bool shouldExitLoop = false;
+        bool hasRetryableState = false;
         {
             std::lock_guard<std::mutex> lock(g_lifecycleMutex);
             AdvanceHookLifecycleLocked();
@@ -254,10 +305,19 @@ DWORD WINAPI HookWatcherThread(LPVOID) {
                  g_state.failedSignaled);
             const bool pinFailSettled = (g_state.pinFailedTerminal && g_state.failedSignaled);
 
+            hasRetryableState =
+                (g_state.openvrStatus == BackendStatus::TransientFailure ||
+                 g_state.oculusStatus == BackendStatus::TransientFailure ||
+                 !g_state.loadedSignaled ||
+                 (g_state.openvrStatus == BackendStatus::ReadyVerified && !g_state.readySignaled) ||
+                 (g_state.oculusStatus == BackendStatus::ReadyVerified && !g_state.readySignaled));
+
             if (g_state.loadedSignaled &&
                 (pinFailSettled || anyTerminalFailed || (openvrSettled && oculusSettled))) {
                 shouldExitLoop = true;
-            } else if ((g_state.pinFailedTerminal ||
+                settledAllBackends = true;
+            } else if (!ldrRegistered &&
+                       (g_state.pinFailedTerminal ||
                         anyReady ||
                         g_state.openvrStatus == BackendStatus::TerminalFailure ||
                         g_state.oculusStatus == BackendStatus::TerminalFailure) &&
@@ -266,11 +326,36 @@ DWORD WINAPI HookWatcherThread(LPVOID) {
             }
         }
 
-        if (shouldExitLoop) {
+        if (shouldExitLoop || g_stopWatcher.load(std::memory_order_relaxed)) {
             break;
         }
 
-        Sleep(100);
+        const DWORD waitMs = (ldrRegistered && !hasRetryableState) ? INFINITE : 100;
+        if (stopEvent && dllEvent) {
+            HANDLE waits[2] = { stopEvent, dllEvent };
+            const DWORD res = WaitForMultipleObjects(2, waits, FALSE, waitMs);
+            if (res == WAIT_OBJECT_0) {
+                break;
+            }
+        } else if (stopEvent) {
+            if (WaitForSingleObject(stopEvent, waitMs) == WAIT_OBJECT_0) {
+                break;
+            }
+        } else {
+            Sleep(100);
+        }
+    }
+
+    // Only unregister outside process teardown so DLL_PROCESS_DETACH never contends on Loader Lock.
+    const bool unregistered = (settledAllBackends && dllNotifyCookie && pUnregisterDllNotify &&
+                               !g_stopWatcher.load(std::memory_order_relaxed) &&
+                               pUnregisterDllNotify(dllNotifyCookie) == 0);
+
+    g_hDllNotifyEvent.store(nullptr, std::memory_order_release);
+    g_hStopEvent.store(nullptr, std::memory_order_release);
+    if (unregistered || !ldrRegistered) {
+        if (dllEvent) CloseHandle(dllEvent);
+        if (stopEvent) CloseHandle(stopEvent);
     }
     return 0;
 }
@@ -292,11 +377,16 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             }
             break;
         }
-        case DLL_PROCESS_DETACH:
-            // Module stays pinned (GET_MODULE_HANDLE_EX_FLAG_PIN); avoid acquiring
-            // g_lifecycleMutex or closing shared handles under the Windows Loader Lock.
+        case DLL_PROCESS_DETACH: {
+            // Module stays pinned (GET_MODULE_HANDLE_EX_FLAG_PIN); never acquire g_lifecycleMutex,
+            // wait on worker threads, or close shared event handles under the Windows Loader Lock.
             g_stopWatcher.store(true, std::memory_order_relaxed);
+            HANDLE stopEv = g_hStopEvent.load(std::memory_order_acquire);
+            if (stopEv) {
+                SetEvent(stopEv);
+            }
             break;
+        }
         default:
             break;
     }
