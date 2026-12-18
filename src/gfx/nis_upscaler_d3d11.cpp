@@ -334,14 +334,33 @@ void NisUpscalerD3D11::ClearCache() {
     g_smaaPass.Reset();
 }
 
+void NisUpscalerD3D11::Shutdown() {
+    const bool hadState = initialized_ || (device_ != nullptr) ||
+                          (upscaleShader_ != nullptr) || (constantsBuffer_ != nullptr) ||
+                          (sampler_ != nullptr) || (scalerCoeffTexture_ != nullptr) ||
+                          (usmCoeffTexture_ != nullptr) || (scalerCoeffView_ != nullptr) ||
+                          (usmCoeffView_ != nullptr);
+    ClearCache();
+    usmCoeffView_.Reset();
+    scalerCoeffView_.Reset();
+    usmCoeffTexture_.Reset();
+    scalerCoeffTexture_.Reset();
+    sampler_.Reset();
+    constantsBuffer_.Reset();
+    upscaleShader_.Reset();
+    device_.Reset();
+    initialized_ = false;
+    if (hadState) {
+        LogMessage(LogLevel::Info, "NisUpscalerD3D11 shut down cleanly.");
+    }
+}
+
 bool NisUpscalerD3D11::Initialize(ID3D11Device* device) {
     if (!device) {
         LogMessage(LogLevel::Error, "NisUpscalerD3D11: Null ID3D11Device pointer.");
         return false;
     }
-    if (device_.Get() != device) {
-        ClearCache();
-    }
+    Shutdown();
     device_ = device;
 
     HRESULT hr = device_->CreateComputeShader(

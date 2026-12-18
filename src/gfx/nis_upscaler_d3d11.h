@@ -43,6 +43,7 @@ public:
     bool Initialize(ID3D11Device* device);
     bool IsInitialized() const { return initialized_; }
     void ClearCache();
+    void Shutdown();
 
     bool Upscale(ID3D11DeviceContext* ctx,
                  ID3D11Texture2D* src,

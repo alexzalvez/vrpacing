@@ -133,12 +133,14 @@ void StoreD3D11State(ID3D11DeviceContext* context, D3D11State& state) {
     context->CSGetConstantBuffers(0, 1, state.csConstantBuffer.ReleaseAndGetAddressOf());
     context->CSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, state.csShaderResources);
     context->CSGetUnorderedAccessViews(0, D3D11_1_UAV_SLOT_COUNT, state.csUavs);
+    context->CSGetSamplers(0, 2, state.csSamplers);
 }
 
 void RestoreD3D11State(ID3D11DeviceContext* context, const D3D11State& state) {
     context->CSSetShader(state.computeShader.Get(), nullptr, 0);
     context->CSSetConstantBuffers(0, 1, state.csConstantBuffer.GetAddressOf());
     context->CSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, state.csShaderResources);
+    context->CSSetSamplers(0, 2, state.csSamplers);
 
     for (int i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
         if (state.csShaderResources[i]) {
@@ -152,6 +154,12 @@ void RestoreD3D11State(ID3D11DeviceContext* context, const D3D11State& state) {
     for (int i = 0; i < D3D11_1_UAV_SLOT_COUNT; ++i) {
         if (state.csUavs[i]) {
             state.csUavs[i]->Release();
+        }
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        if (state.csSamplers[i]) {
+            state.csSamplers[i]->Release();
         }
     }
 }

@@ -287,28 +287,39 @@ void FlushOpenXrDiagnosticsLog() {
 }
 
 bool IsCurrentProcessVrsAutoExcluded() {
-    static int s_cached = -1;
-    if (s_cached != -1) return (s_cached == 1);
+    static int s_exeCached = -1;
+    if (s_exeCached == -1) {
+        wchar_t modPath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, modPath, MAX_PATH);
+        std::wstring p(modPath);
+        const auto pos = p.find_last_of(L"\\/");
+        if (pos != std::wstring::npos) p = p.substr(pos + 1);
+        std::transform(p.begin(), p.end(), p.begin(), ::towlower);
 
-    wchar_t modPath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, modPath, MAX_PATH);
-    std::wstring p(modPath);
-    const auto pos = p.find_last_of(L"\\/");
-    if (pos != std::wstring::npos) p = p.substr(pos + 1);
-    std::transform(p.begin(), p.end(), p.begin(), ::towlower);
-
-    if (IsVrsAutoExcludedExeName(p)) {
-        s_cached = 1;
-        std::string utf8Name;
-        const int n = WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (n > 1) {
-            utf8Name.resize(static_cast<size_t>(n - 1));
-            WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, utf8Name.data(), n, nullptr, nullptr);
+        if (IsVrsAutoExcludedExeName(p)) {
+            s_exeCached = 1;
+            std::string utf8Name;
+            const int n = WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            if (n > 1) {
+                utf8Name.resize(static_cast<size_t>(n - 1));
+                WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, utf8Name.data(), n, nullptr, nullptr);
+            }
+            LogMessage(LogLevel::Info, "OpenXR Layer: VRS auto-excluded for " + utf8Name + " (NIS, SMAA and Pacing remain active).");
+        } else {
+            s_exeCached = 0;
         }
-        LogMessage(LogLevel::Info, "OpenXR Layer: VRS auto-excluded for " + utf8Name + " (NIS, SMAA and Pacing remain active).");
+    }
+    if (s_exeCached == 1) {
         return true;
     }
-    s_cached = 0;
+
+    if (GetModuleHandleW(L"RealVR64.dll") != nullptr || GetModuleHandleW(L"RealVR32.dll") != nullptr) {
+        static std::atomic<bool> s_realVrLogged{ false };
+        if (!s_realVrLogged.exchange(true, std::memory_order_relaxed)) {
+            LogMessage(LogLevel::Info, "OpenXR Layer: RealVR64.dll detected (Luke Ross interop). VRS auto-excluded; NIS, SMAA and Pacing remain active.");
+        }
+        return true;
+    }
     return false;
 }
 
@@ -646,7 +657,7 @@ XrResult XRAPI_CALL Impl_xrCreateSession(XrInstance instance, const XrSessionCre
                 g_d3d12Device = d3d12->device;
                 g_d3d12Queue = d3d12->queue;
                 LogMessage(LogLevel::Info, "OpenXR Layer: Captured ID3D12Device in xrCreateSession.");
-                if (!IsCurrentProcessBlacklisted() && !IsOpenCompositeActive()) {
+                if (!IsCurrentProcessBlacklisted() && !IsOpenCompositeActive() && !IsCurrentProcessVrsAutoExcluded()) {
                     VrsFoveatedD3D12::Instance().OnSessionCreated(g_d3d12Device.Get(), g_cfg.vrs12.extraFormats);
                 }
             }
@@ -705,58 +716,93 @@ XrResult XRAPI_CALL Impl_xrCreateSession(XrInstance instance, const XrSessionCre
 }
 
 XrResult XRAPI_CALL Impl_xrDestroySession(XrSession session) {
-    std::lock_guard<std::mutex> lock(g_layerMutex);
-    if (g_d3d11Device && !IsCurrentProcessBlacklisted()) {
-        if (g_d3d11Context) {
-            VrsFoveatedD3D11::Instance().DisableVRS(g_d3d11Context.Get(), true);
+    {
+        std::lock_guard<std::mutex> lock(g_layerMutex);
+        if (g_d3d11Device && !IsCurrentProcessBlacklisted()) {
+            if (g_d3d11Context) {
+                VrsFoveatedD3D11::Instance().DisableVRS(g_d3d11Context.Get(), true);
+            }
+            VrsFoveatedD3D11::Instance().Shutdown("DestroySession");
+            VrsFoveatedD3D11::Instance().ClearExcludedTextures();
         }
-        VrsFoveatedD3D11::Instance().Shutdown("DestroySession");
-        VrsFoveatedD3D11::Instance().ClearExcludedTextures();
-    }
-    if (g_d3d12Device && !IsCurrentProcessBlacklisted()) {
-        VrsFoveatedD3D12::Instance().Shutdown("DestroySession");
-        VrsFoveatedD3D12::Instance().ClearSwapchainTextures();
-    }
-    g_d3d12Bridge.Reset();
-    g_d3d12Use11On12 = false;
-    g_d3d12Queue.Reset();
-    g_vrsTargetEyeW = 0;
-    g_vrsTargetEyeH = 0;
-    g_vrsLastEnabled = false;
-    g_vrsLastDebugMode = -1;
-    ResetVrsTargetEyeLogHistory();
-    g_swapchains.clear();
-    g_openXrD3D11Active.store(false, std::memory_order_relaxed);
-    SetOpenXrSessionActive(false);
-    GetOpenXrVulkanSync().openXrOwnsDxPipeline.store(false, std::memory_order_relaxed);
-    GetOpenXrVulkanSync().vulkanPresentActive.store(false, std::memory_order_relaxed);
-    GetOpenXrVulkanSync().vulkanTornDown.store(false, std::memory_order_relaxed);
-    g_vdxrBridgeStandby.store(false, std::memory_order_relaxed);
-    g_vdxrBridgeActive.store(false, std::memory_order_relaxed);
-    g_vdxrWarmupFrames.store(0, std::memory_order_relaxed);
-    if (g_shm.IsOpenXrD3D11ActiveForCurrentProcess()) {
-        g_shm.SetOpenXrD3D11Pid(0);
-    }
-    FlushOpenXrDiagnosticsLog();
-    ShutdownVulkanPacingStats();
-    if (g_activeSession == session) {
-        g_activeSession = XR_NULL_HANDLE;
+        if (g_d3d12Device && !IsCurrentProcessBlacklisted()) {
+            VrsFoveatedD3D12::Instance().Shutdown("DestroySession");
+            VrsFoveatedD3D12::Instance().ClearSwapchainTextures();
+        }
+        g_d3d12Bridge.Reset();
+        g_d3d12Use11On12 = false;
+        g_d3d12Queue.Reset();
+        g_vrsTargetEyeW = 0;
+        g_vrsTargetEyeH = 0;
+        g_vrsLastEnabled = false;
+        g_vrsLastDebugMode = -1;
+        ResetVrsTargetEyeLogHistory();
+        g_swapchains.clear();
+        g_upscaler.Shutdown();
+        if (g_d3d11Context) {
+            g_d3d11Context->Flush();
+        }
+        g_d3d11Context.Reset();
+        g_d3d11Device.Reset();
+        g_d3d12Device.Reset();
+        g_openXrD3D11Active.store(false, std::memory_order_relaxed);
+        SetOpenXrSessionActive(false);
+        GetOpenXrVulkanSync().openXrOwnsDxPipeline.store(false, std::memory_order_relaxed);
+        GetOpenXrVulkanSync().vulkanPresentActive.store(false, std::memory_order_relaxed);
+        GetOpenXrVulkanSync().vulkanTornDown.store(false, std::memory_order_relaxed);
+        g_vdxrBridgeStandby.store(false, std::memory_order_relaxed);
+        g_vdxrBridgeActive.store(false, std::memory_order_relaxed);
+        g_vdxrWarmupFrames.store(0, std::memory_order_relaxed);
+        if (g_shm.IsOpenXrD3D11ActiveForCurrentProcess()) {
+            g_shm.SetOpenXrD3D11Pid(0);
+        }
+        FlushOpenXrDiagnosticsLog();
+        ShutdownVulkanPacingStats();
+        if (g_activeSession == session) {
+            g_activeSession = XR_NULL_HANDLE;
+        }
     }
     return g_nextDestroySession ? g_nextDestroySession(session) : XR_SUCCESS;
 }
 
 XrResult XRAPI_CALL Impl_xrDestroyInstance(XrInstance instance) {
-    if (g_d3d11Context) {
-        VrsFoveatedD3D11::Instance().DisableVRS(g_d3d11Context.Get(), true);
+    {
+        std::lock_guard<std::mutex> lock(g_layerMutex);
+        if (g_d3d11Context) {
+            VrsFoveatedD3D11::Instance().DisableVRS(g_d3d11Context.Get(), true);
+        }
+        VrsFoveatedD3D11::Instance().Shutdown("DestroyInstance");
+        VrsFoveatedD3D11::Instance().ClearExcludedTextures();
+        if (g_d3d12Device) {
+            VrsFoveatedD3D12::Instance().Shutdown("DestroyInstance");
+            VrsFoveatedD3D12::Instance().ClearSwapchainTextures();
+        }
+        g_d3d12Bridge.Reset();
+        g_d3d12Use11On12 = false;
+        g_d3d12Queue.Reset();
+        g_swapchains.clear();
+        g_upscaler.Shutdown();
+        if (g_d3d11Context) {
+            g_d3d11Context->Flush();
+        }
+        g_d3d11Context.Reset();
+        g_d3d11Device.Reset();
+        g_d3d12Device.Reset();
+        g_openXrD3D11Active.store(false, std::memory_order_relaxed);
+        GetOpenXrVulkanSync().openXrOwnsDxPipeline.store(false, std::memory_order_relaxed);
+        GetOpenXrVulkanSync().vulkanPresentActive.store(false, std::memory_order_relaxed);
+        GetOpenXrVulkanSync().vulkanTornDown.store(false, std::memory_order_relaxed);
+        g_vdxrBridgeStandby.store(false, std::memory_order_relaxed);
+        g_vdxrBridgeActive.store(false, std::memory_order_relaxed);
+        g_vdxrWarmupFrames.store(0, std::memory_order_relaxed);
+        if (g_shm.IsOpenXrD3D11ActiveForCurrentProcess()) {
+            g_shm.SetOpenXrD3D11Pid(0);
+        }
+        g_activeSession = XR_NULL_HANDLE;
+        FlushOpenXrDiagnosticsLog();
+        ShutdownVulkanPacingStats();
+        SetOpenXrSessionActive(false);
     }
-    VrsFoveatedD3D11::Instance().Shutdown("DestroyInstance");
-    VrsFoveatedD3D11::Instance().ClearExcludedTextures();
-    if (g_d3d12Device) {
-        VrsFoveatedD3D12::Instance().Shutdown("DestroyInstance");
-    }
-    FlushOpenXrDiagnosticsLog();
-    ShutdownVulkanPacingStats();
-    SetOpenXrSessionActive(false);
     if (g_nextDestroyInstance) {
         return g_nextDestroyInstance(instance);
     }
@@ -1040,18 +1086,20 @@ XrResult XRAPI_CALL Impl_xrCreateSwapchain(XrSession session, const XrSwapchainC
 }
 
 XrResult XRAPI_CALL Impl_xrDestroySwapchain(XrSwapchain swapchain) {
-    std::lock_guard<std::mutex> lock(g_layerMutex);
-    auto it = g_swapchains.find(swapchain);
-    if (it != g_swapchains.end()) {
-        for (auto& tex : it->second.appTextures) {
-            VrsFoveatedD3D11::Instance().UnregisterExcludedTexture(tex.Get());
+    {
+        std::lock_guard<std::mutex> lock(g_layerMutex);
+        auto it = g_swapchains.find(swapchain);
+        if (it != g_swapchains.end()) {
+            for (auto& tex : it->second.appTextures) {
+                VrsFoveatedD3D11::Instance().UnregisterExcludedTexture(tex.Get());
+            }
+            for (auto& tex : it->second.realTextures) {
+                VrsFoveatedD3D11::Instance().UnregisterExcludedTexture(tex.Get());
+            }
+            g_swapchains.erase(it);
         }
-        for (auto& tex : it->second.realTextures) {
-            VrsFoveatedD3D11::Instance().UnregisterExcludedTexture(tex.Get());
-        }
-        g_swapchains.erase(it);
+        g_upscaler.ClearCache();
     }
-    g_upscaler.ClearCache();
     return g_nextDestroySwapchain ? g_nextDestroySwapchain(swapchain) : XR_SUCCESS;
 }
 
