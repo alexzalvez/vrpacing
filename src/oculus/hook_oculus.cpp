@@ -363,7 +363,8 @@ bool ShouldLogSwapchainCreated(OculusSessionContext& ctx, int eye, int inW, int 
 
 bool EnsureOutputChains(ovrSession session, ovrTextureSwapChain leftInput, ovrTextureSwapChain rightInput) {
     if (!session || !leftInput || !g_ovrGetTextureSwapChainDesc ||
-        !g_ovrCreateTextureSwapChainDX || !g_ovrGetTextureSwapChainLength || !g_ovrGetTextureSwapChainCurrentIndex) {
+        !g_ovrCreateTextureSwapChainDX || !g_ovrGetTextureSwapChainLength ||
+        !g_ovrGetTextureSwapChainCurrentIndex || !g_ovrCommitTextureSwapChain) {
         return false;
     }
 
@@ -391,7 +392,9 @@ bool EnsureOutputChains(ovrSession session, ovrTextureSwapChain leftInput, ovrTe
     }
 
     const bool chainsChanged = (leftInput != ctx.lastInputChains[0]) || (rightInput != ctx.lastInputChains[1]) || dimOrFmtChanged;
-    if (!chainsChanged && ctx.outputChains[0].chain != nullptr) {
+    const bool singleTexture = (rightInput == nullptr || rightInput == leftInput);
+    if (!chainsChanged && ctx.outputChains[0].chain != nullptr &&
+        (singleTexture || ctx.outputChains[1].chain != nullptr)) {
         return true;
     }
 
@@ -399,8 +402,6 @@ bool EnsureOutputChains(ovrSession session, ovrTextureSwapChain leftInput, ovrTe
 
     ctx.lastInputChains[0] = leftInput;
     ctx.lastInputChains[1] = rightInput;
-
-    const bool singleTexture = (rightInput == nullptr || rightInput == leftInput);
 
     for (int eye = 0; eye < ovrEye_Count; ++eye) {
         if (eye == 1 && singleTexture) {
@@ -420,9 +421,11 @@ bool EnsureOutputChains(ovrSession session, ovrTextureSwapChain leftInput, ovrTe
             g_upscaleStatus = -1;
             g_lastHResult = descRes;
             LogMessage(LogLevel::Error, "Oculus Hook: ovr_GetTextureSwapChainDesc failed. Res=" + std::to_string(descRes));
+            CleanupOutputChains(ctx);
             return false;
         }
         if (desc.Type != ovrTexture_2D || desc.Width <= 0 || desc.Height <= 0) {
+            CleanupOutputChains(ctx);
             return false;
         }
 
@@ -451,6 +454,7 @@ bool EnsureOutputChains(ovrSession session, ovrTextureSwapChain leftInput, ovrTe
                 if (!s_warnedNonD3D11.exchange(true)) {
                     LogMessage(LogLevel::Warn, "Oculus Hook: Could not retrieve ID3D11Texture2D from current swapchain.");
                 }
+                CleanupOutputChains(ctx);
                 return false;
             }
         }
@@ -458,6 +462,7 @@ bool EnsureOutputChains(ovrSession session, ovrTextureSwapChain leftInput, ovrTe
         if (!ctx.device) {
             g_upscaleStatus = -2;
             LogMessage(LogLevel::Error, "Oculus Hook: Could not capture ID3D11Device from swapchain.");
+            CleanupOutputChains(ctx);
             return false;
         }
 
@@ -495,6 +500,7 @@ bool EnsureOutputChains(ovrSession session, ovrTextureSwapChain leftInput, ovrTe
             g_upscaleStatus = -1;
             g_lastHResult = createRes;
             LogMessage(LogLevel::Error, "Oculus Hook: ovr_CreateTextureSwapChainDX failed. Res=" + std::to_string(createRes));
+            CleanupOutputChains(ctx);
             return false;
         }
 
@@ -1253,9 +1259,7 @@ bool InstallOculusHooks() {
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, matchedDllName, &hPinnedOvr);
     }
 
-    InitLogging();
-    g_cfg = LoadConfig();
-    g_limiter.Initialize();
+    EnsureInit();
 
     g_ovrCreateTextureSwapChainDX = reinterpret_cast<ovrCreateTextureSwapChainDXFn>(GetProcAddress(mod, "ovr_CreateTextureSwapChainDX"));
     g_ovrGetTextureSwapChainLength = reinterpret_cast<ovrGetTextureSwapChainLengthFn>(GetProcAddress(mod, "ovr_GetTextureSwapChainLength"));

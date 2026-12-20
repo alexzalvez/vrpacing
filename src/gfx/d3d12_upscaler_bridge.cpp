@@ -35,7 +35,10 @@ T* UnwrapStreamline(T* obj) {
 } // namespace
 
 void D3D12UpscalerBridge::Reset() {
-    upscaler_.ClearCache();
+    upscaler_.Shutdown();
+    if (d3d11Context_) {
+        d3d11Context_->Flush();
+    }
     d3d11On12_.Reset();
     d3d11Context_.Reset();
     d3d11Device_.Reset();

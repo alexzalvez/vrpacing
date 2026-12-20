@@ -1209,8 +1209,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 
     g_mapFile = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(vrpacing::SharedState), vrpacing::kSharedStateName);
-    void* view = MapViewOfFile(g_mapFile, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(vrpacing::SharedState));
-    g_shared = reinterpret_cast<vrpacing::SharedState*>(view);
+    void* view = nullptr;
+    if (g_mapFile) {
+        view = MapViewOfFile(g_mapFile, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(vrpacing::SharedState));
+        g_shared = reinterpret_cast<vrpacing::SharedState*>(view);
+    } else {
+        vrpacing::LogMessage(vrpacing::LogLevel::Error, "VRPacingTray: CreateFileMappingW failed.");
+        g_shared = nullptr;
+    }
     if (g_shared) {
         *g_shared = {};
         g_shared->version = vrpacing::kSharedStateVersion;

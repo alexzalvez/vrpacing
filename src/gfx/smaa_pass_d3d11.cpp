@@ -54,6 +54,7 @@ bool SmaaPassD3D11::Initialize(ID3D11Device* device) {
         FAILED(device_->CreateComputeShader(g_SmaaBlendShader, sizeof(g_SmaaBlendShader), nullptr, shaderBlend_.ReleaseAndGetAddressOf())) ||
         FAILED(device_->CreateComputeShader(g_SmaaNeighborShader, sizeof(g_SmaaNeighborShader), nullptr, shaderNeighbor_.ReleaseAndGetAddressOf()))) {
         LogMessage(LogLevel::Error, "SmaaPassD3D11: Failed to create SMAA compute shaders.");
+        Reset();
         return false;
     }
 
@@ -63,6 +64,7 @@ bool SmaaPassD3D11::Initialize(ID3D11Device* device) {
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device_->CreateBuffer(&bd, nullptr, constantBuffer_.ReleaseAndGetAddressOf()))) {
+        Reset();
         return false;
     }
 
@@ -74,11 +76,13 @@ bool SmaaPassD3D11::Initialize(ID3D11Device* device) {
     sd.MinLOD = 0;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     if (FAILED(device_->CreateSamplerState(&sd, linearSampler_.ReleaseAndGetAddressOf()))) {
+        Reset();
         return false;
     }
 
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
     if (FAILED(device_->CreateSamplerState(&sd, pointSampler_.ReleaseAndGetAddressOf()))) {
+        Reset();
         return false;
     }
 
@@ -99,6 +103,7 @@ bool SmaaPassD3D11::Initialize(ID3D11Device* device) {
         initData.SysMemPitch = AREATEX_WIDTH * 2;
         if (FAILED(device_->CreateTexture2D(&td, &initData, areaTex_.ReleaseAndGetAddressOf())) ||
             FAILED(device_->CreateShaderResourceView(areaTex_.Get(), nullptr, areaTexSrv_.ReleaseAndGetAddressOf()))) {
+            Reset();
             return false;
         }
     }
@@ -120,6 +125,7 @@ bool SmaaPassD3D11::Initialize(ID3D11Device* device) {
         initData.SysMemPitch = SEARCHTEX_WIDTH;
         if (FAILED(device_->CreateTexture2D(&td, &initData, searchTex_.ReleaseAndGetAddressOf())) ||
             FAILED(device_->CreateShaderResourceView(searchTex_.Get(), nullptr, searchTexSrv_.ReleaseAndGetAddressOf()))) {
+            Reset();
             return false;
         }
     }
@@ -224,10 +230,11 @@ ID3D11ShaderResourceView* SmaaPassD3D11::Apply(
     cb.viewportOffset[1] = viewY;
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (SUCCEEDED(context->Map(constantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
-        std::memcpy(mapped.pData, &cb, sizeof(cb));
-        context->Unmap(constantBuffer_.Get(), 0);
+    if (FAILED(context->Map(constantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
+        return inputSrv;
     }
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    context->Unmap(constantBuffer_.Get(), 0);
 
     const UINT gx = (viewWidth + 7) / 8;
     const UINT gy = (viewHeight + 7) / 8;

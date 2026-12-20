@@ -1110,16 +1110,19 @@ XrResult XRAPI_CALL Impl_xrEnumerateSwapchainImages(XrSwapchain swapchain, uint3
     if (it == g_swapchains.end()) {
         XrResult r_enum = g_nextEnumerateSwapchainImages(swapchain, imageCapacityInput, imageCountOutput, images);
         if (XR_SUCCEEDED(r_enum) && images && imageCapacityInput > 0) {
+            const uint32_t writtenCount = imageCountOutput
+                ? (std::min)(imageCapacityInput, *imageCountOutput)
+                : imageCapacityInput;
             if (images->type == XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR) {
                 auto* realD3d = reinterpret_cast<XrSwapchainImageD3D11KHR*>(images);
-                for (uint32_t j = 0; j < imageCapacityInput; ++j) {
+                for (uint32_t j = 0; j < writtenCount; ++j) {
                     if (realD3d[j].texture) {
                         VrsFoveatedD3D11::Instance().RegisterExcludedTexture(realD3d[j].texture);
                     }
                 }
             } else if (images->type == XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR) {
                 auto* realD3d12 = reinterpret_cast<XrSwapchainImageD3D12KHR*>(images);
-                for (uint32_t j = 0; j < imageCapacityInput; ++j) {
+                for (uint32_t j = 0; j < writtenCount; ++j) {
                     if (realD3d12[j].texture) {
                         VrsFoveatedD3D12::Instance().RegisterSwapchainTexture(realD3d12[j].texture);
                     }

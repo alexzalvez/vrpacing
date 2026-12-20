@@ -148,7 +148,10 @@ void RestoreD3D11State(ID3D11DeviceContext* context, const D3D11State& state) {
         }
     }
 
-    UINT initCounts[D3D11_1_UAV_SLOT_COUNT] = {};
+    UINT initCounts[D3D11_1_UAV_SLOT_COUNT];
+    for (int i = 0; i < D3D11_1_UAV_SLOT_COUNT; ++i) {
+        initCounts[i] = static_cast<UINT>(-1);
+    }
     context->CSSetUnorderedAccessViews(0, D3D11_1_UAV_SLOT_COUNT, state.csUavs, initCounts);
 
     for (int i = 0; i < D3D11_1_UAV_SLOT_COUNT; ++i) {

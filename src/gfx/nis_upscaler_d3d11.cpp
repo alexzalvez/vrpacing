@@ -756,6 +756,9 @@ bool NisUpscalerD3D11::Upscale(ID3D11DeviceContext* ctx,
                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
 
         gameStem = GetCleanProcessStem();
+        if (gameStem.size() > 64) {
+            gameStem.resize(64);
+        }
         out1xW = (desc.srcRect.width > 0) ? desc.srcRect.width : srcDesc.Width;
         out1xH = (desc.srcRect.height > 0) ? desc.srcRect.height : srcDesc.Height;
         out2xW = (desc.dstRect.width > 0) ? desc.dstRect.width : dstDesc.Width;
@@ -765,8 +768,7 @@ bool NisUpscalerD3D11::Upscale(ID3D11DeviceContext* ctx,
         if (smaaAppliedThisFrame) {
             if (Upscale(ctx, activeSrcSrv.Get(), activeDstUav.Get(),
                         srcDesc.Width, srcDesc.Height, dstDesc.Width, dstDesc.Height, desc)) {
-                wchar_t file3[220]{};
-                swprintf_s(file3, L"VRPacing_%s_%s_3_NIS_2x_%ux%u.png", timeBuf, gameStem.c_str(), out2xW, out2xH);
+                const std::wstring file3 = L"VRPacing_" + std::wstring(timeBuf) + L"_" + gameStem + L"_3_NIS_2x_" + std::to_wstring(out2xW) + L"x" + std::to_wstring(out2xH) + L".png";
                 okNisRaw2x = CaptureTextureRegionToPng(device_.Get(), ctx, dstCaptureTex, dstCaptureSlice, desc.dstRect, (outDir / file3).wstring());
             }
         }
@@ -808,23 +810,19 @@ bool NisUpscalerD3D11::Upscale(ID3D11DeviceContext* ctx,
                                              ? g_fallback.srcTex.Get() : src;
         const int srcCaptureSlice = (srcCaptureTex == g_fallback.srcTex.Get()) ? 0 : desc.srcArrayIndex;
 
-        wchar_t file1x[220]{};
-        swprintf_s(file1x, L"VRPacing_%s_%s_1_Native_1x_%ux%u.png", timeBuf, gameStem.c_str(), out1xW, out1xH);
+        const std::wstring file1x = L"VRPacing_" + std::wstring(timeBuf) + L"_" + gameStem + L"_1_Native_1x_" + std::to_wstring(out1xW) + L"x" + std::to_wstring(out1xH) + L".png";
         const bool ok1 = CaptureTextureRegionToPng(device_.Get(), ctx, srcCaptureTex, srcCaptureSlice, desc.srcRect, (outDir / file1x).wstring());
 
         bool okFinal = false;
         if (smaaAppliedThisFrame && g_smaaPass.GetOutputTexture()) {
-            wchar_t file2[220]{};
-            wchar_t file4[220]{};
-            swprintf_s(file2, L"VRPacing_%s_%s_2_SMAA_1x_%ux%u.png", timeBuf, gameStem.c_str(), out1xW, out1xH);
-            swprintf_s(file4, L"VRPacing_%s_%s_4_SMAA_NIS_2x_%ux%u.png", timeBuf, gameStem.c_str(), out2xW, out2xH);
+            const std::wstring file2 = L"VRPacing_" + std::wstring(timeBuf) + L"_" + gameStem + L"_2_SMAA_1x_" + std::to_wstring(out1xW) + L"x" + std::to_wstring(out1xH) + L".png";
+            const std::wstring file4 = L"VRPacing_" + std::wstring(timeBuf) + L"_" + gameStem + L"_4_SMAA_NIS_2x_" + std::to_wstring(out2xW) + L"x" + std::to_wstring(out2xH) + L".png";
 
             const bool ok2 = CaptureTextureRegionToPng(device_.Get(), ctx, g_smaaPass.GetOutputTexture(), 0, desc.srcRect, (outDir / file2).wstring());
             const bool ok4 = CaptureTextureRegionToPng(device_.Get(), ctx, dstCaptureTex, dstCaptureSlice, desc.dstRect, (outDir / file4).wstring());
             okFinal = (ok1 && ok2 && okNisRaw2x && ok4);
         } else {
-            wchar_t file2x[220]{};
-            swprintf_s(file2x, L"VRPacing_%s_%s_2_NIS_2x_%ux%u.png", timeBuf, gameStem.c_str(), out2xW, out2xH);
+            const std::wstring file2x = L"VRPacing_" + std::wstring(timeBuf) + L"_" + gameStem + L"_2_NIS_2x_" + std::to_wstring(out2xW) + L"x" + std::to_wstring(out2xH) + L".png";
             const bool ok2 = CaptureTextureRegionToPng(device_.Get(), ctx, dstCaptureTex, dstCaptureSlice, desc.dstRect, (outDir / file2x).wstring());
             okFinal = (ok1 && ok2);
         }

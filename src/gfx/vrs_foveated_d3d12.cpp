@@ -738,17 +738,19 @@ bool VrsFoveatedD3D12::AllocateAndUploadVrsTextureLocked(uint32_t eyeW, uint32_t
         WaitForSingleObject(fenceEvent_, 5000);
     }
 
-    leakedResources_.push_back(uploadBuf);
-    leakedResources_.push_back(uploadBufDw);
-
     if (uploadFence_->GetCompletedValue() < fenceValue_) {
         LogMessage(LogLevel::Error, "VRS12: upload fence timeout");
+        leakedResources_.push_back(uploadBuf);
+        leakedResources_.push_back(uploadBufDw);
         if (needNewAllocation) {
             if (targetTex) leakedResources_.push_back(targetTex);
             if (targetTexDw) leakedResources_.push_back(targetTexDw);
         }
         return false;
     }
+
+    uploadBuf->Release();
+    uploadBufDw->Release();
 
     if (needNewAllocation) {
         if (currentVrsTexture_ && currentVrsTexture_ != targetTex) {
@@ -803,6 +805,11 @@ void VrsFoveatedD3D12::UpdateTarget(ID3D12Device* dev,
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (!tier2Supported_ || !dev || eyeWidth == 0 || eyeHeight == 0) {
+        enabled_.store(false, std::memory_order_relaxed);
+        return;
+    }
+
+    if (!enabled) {
         enabled_.store(false, std::memory_order_relaxed);
         return;
     }
@@ -1342,12 +1349,9 @@ void VrsFoveatedD3D12::Shutdown(const char* reason) {
 }
 
 void VrsFoveatedD3D12::ShutdownOnProcessDetach() {
-    if (!capabilityChecked_) return;
-    if (!shutdownLogged_.exchange(true, std::memory_order_relaxed)) {
-        enabled_.store(false, std::memory_order_relaxed);
-        ClearAllBoundLists();
-        LogMessage(LogLevel::Info, "VRS12: Shutdown (reason=ProcessDetach)");
-    }
+    enabled_.store(false, std::memory_order_relaxed);
+    vrs12Ready_.store(false, std::memory_order_relaxed);
+    shutdownLogged_.store(true, std::memory_order_relaxed);
 }
 
 } // namespace vrpacing

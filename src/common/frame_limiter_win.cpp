@@ -55,6 +55,10 @@ bool FrameLimiterWin::Initialize() {
         return false;
     }
 
+    if (timerHandle_) {
+        CloseHandle(static_cast<HANDLE>(timerHandle_));
+        timerHandle_ = nullptr;
+    }
     timerHandle_ = timer;
     nextDeadline_ = 0;
     prevExitQpc_ = 0;
